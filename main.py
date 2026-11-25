@@ -110,6 +110,9 @@ def get_base_dir():
 BASE_DIR        = get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
+# SAM: the primary skill (skills/*.primary.md) is placed BEFORE the prompt, so the
+# rule that governs making new skills is the first thing the model reads.
+PRIMARY_SKILL_PATH = BASE_DIR / "skills" / "skill-creation.primary.md"
 # SAM: a much shorter prompt for the local engine. The full one (~15k chars plus
 # the capability list) took minutes to prefill on a 4-core laptop CPU.
 PROMPT_LOCAL_PATH = BASE_DIR / "core" / "prompt_local.txt"
@@ -414,15 +417,25 @@ def _load_local_prompt() -> str:
     return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#")).strip()
 
 
+def _load_primary_skill() -> str:
+    """The primary skill block, or '' when the file is missing."""
+    try:
+        return PRIMARY_SKILL_PATH.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
 def _load_system_prompt() -> str:
     try:
-        return PROMPT_PATH.read_text(encoding="utf-8")
+        prompt = PROMPT_PATH.read_text(encoding="utf-8")
     except Exception:
-        return (
+        prompt = (
             "You are SAM, Sachin Verma's personal AI assistant. "
             "Be concise, direct, and always use the provided tools to complete tasks. "
             "Never simulate or guess results — always call the appropriate tool."
         )
+    skill = _load_primary_skill()
+    return f"{skill}\n\n{prompt}" if skill else prompt
 
 _CTRL_RE = re.compile(r"<ctrl\d+>", re.IGNORECASE)
 
