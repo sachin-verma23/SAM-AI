@@ -58,8 +58,8 @@ SAM is SAM customised for **Sachin Verma**. Everything below is new or changed; 
 | `actions/conversation_history.py` | Voice tool: `day` (with `when` in the user's words, or `date`; returns the summary + that day's turns) / `search` (all history) / `recent` |
 | `actions/gesture_control.py` | Voice tool: gestures on / off / status |
 | `core/self_update.py` + `actions/self_update.py` | SAM changes its own code on request: CONFIRM → git branch `sam-self/<time>` → coding agent → compile + `tests.sam_tests` → CONFIRM → apply + restart; `rollback` reverts the last one |
-| `setup_sam.py` | One-command setup after `setup.py`: offline packages, Ollama + model, voices, Whisper, Hey Sam and gesture models, tuned offline/auto settings, final report |
-| `tests/sam_tests.py` | Self-test for every SAM change: `python -m tests.sam_tests` (89 checks) |
+| `setup_sam.py` | One-command setup after `setup.py`: offline packages, Ollama + model, voices, Whisper, Hey Sam and gesture models, tuned offline/auto settings, SAM ON / SAM OFF desktop icons (`--shortcuts` for only those), final report |
+| `tests/sam_tests.py` | Self-test for every SAM change: `python -m tests.sam_tests` (209 checks) |
 | `models/` (git-ignored) | `vosk-model-small-en-in-0.4/` (36 MB) and `gesture_recognizer.task` (8 MB) |
 
 ### Changed behaviour
@@ -80,6 +80,9 @@ SAM is SAM customised for **Sachin Verma**. Everything below is new or changed; 
 | HUD | 30/20 Hz repaint | same, or 15/10 Hz with `ui_lite` |
 | Error "1007" | opened the API-key screen | only a real bad-key message does (`gemini.is_key_error`) |
 | Spoken errors | "Sir, …" hard-coded | neutral; the model addresses the user |
+| Starting SAM | run `main.py` from a terminal / VS Code | SAM ON / SAM OFF desktop icons; starts in the background, asleep; one SAM at a time |
+| Conversation history | kept 90 days | kept forever, compressed, day summaries, exact-day lookup in Hindi/Hinglish |
+| Personality | trusted operator, "sir" | a brother: answers feelings, follows up, advice fitted to the user's situation, "bhai" |
 
 ### How the offline engine works (and why it is built this way)
 Measured on this laptop (i5-8250U, 8 GB, no GPU):
@@ -163,7 +166,7 @@ Say what you want added or changed ("apne code mein … badlo"). **No CONFIRM** 
 - **Window:** PyQt6 "command-center" HUD with a 3-D reactor core or a holographic face that lip-syncs.
 - **Platforms:** Windows, macOS and Linux (X11 works fully; Wayland blocks input and capture).
 - **Licence:** CC BY-NC 4.0, so personal or non-commercial use only.
-- **Size:** about 56,600 lines across 106 files. Biggest files: `main.py` (3,077), `gui/window.py` (2,960), `core/cloud.py` (2,933), `core/screenview.py` (2,225).
+- **Size:** about 57,200 lines of Python across 119 files. Biggest files: `main.py` (3,661), `gui/window.py` (3,109), `core/cloud.py` (2,933), `core/screenview.py` (2,225).
 
 ---
 
@@ -178,7 +181,7 @@ cd "c:\Users\Lenovo\Desktop\Projects\SAM AI"
 - `setup.py` runs `pip install -r requirements.txt` (with OS markers) and `python -m playwright install chromium firefox`, then checks `core/face_model.obj`.
 - First launch: the setup overlay asks for a **Gemini API key** (from https://aistudio.google.com/apikey) and saves it to `config/api_keys.json`.
 - Stop it by saying "shut down" or "goodbye" (`shutdown_sam` tool), by closing the window, or with Ctrl+C in the terminal.
-- Self-test (no network or key needed): `.\.venv\Scripts\python.exe -m providers._tests`, which gives 99/99 passing.
+- Self-test (no network or key needed): `.\.venv\Scripts\python.exe -m providers._tests` (105/105) and `.\.venv\Scripts\python.exe -m tests.sam_tests` (209/209).
 
 ---
 
@@ -227,6 +230,7 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `requirements.txt` | Dependencies (see §25). |
 | `AGENTS.md` | Rules for anyone (or any AI) writing code here: threading, plugins, model calls, GUI. **Read it before writing code.** |
 | `readme.md` | Author's long changelog and feature list (partly out of date, see §26). |
+| `sam_control.py` | What the desktop icons run: `start` (pythonw `main.py --background`, or bring the running SAM to the front) / `stop` (sends `quit`). Standard library only. |
 | `LICENSE` | CC BY-NC 4.0. |
 | `.gitignore` | **Broken**: does not ignore the API key (see AUDIT C1). |
 
@@ -274,7 +278,9 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `viseme.py` | Transcript → mouth shapes (language-independent via Unicode reduction). |
 | `avatar.py`, `avatar_mesh.py`, `face_model.obj` | Software-rendered 3-D head (MediaPipe face mesh, Apache-2.0). |
 | `hotkey.py` | Push-to-talk (Ctrl+Space). Global on Windows via `GetAsyncKeyState` polling. |
-| `wake_word.py` | Local "Hey Sam" via `openwakeword` (optional install). |
+| `wake_word.py` | Front for the wake word: settings, `wake_phrase()` ("Hey Sam, wake up"), threshold; the detector itself is `wake_sam.py` (Vosk). |
+| `wake_sam.py` | "Hey Sam, wake up" detector: Vosk grammar pass + second free-transcript check on the last 3 s. |
+| `instance.py` | One SAM at a time + desktop ON/OFF control on 127.0.0.1:47631 (`ping` / `show` / `quit`). |
 | `platform_support.py` | Detects Wayland or missing macOS permissions; tells the user and the model. |
 | `lazyimport.py` | `LazyModule` proxy so `pyautogui` and `playwright` load only when used. |
 | `tls.py` | HTTPS trusts system roots **plus** certifi (fixes SSL errors on Windows). |
@@ -303,6 +309,9 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 |---|---|
 | `config_manager.py` | Read and write `config/api_keys.json` (atomic, locked). Getter and setter for every setting. |
 | `memory_manager.py` | `long_term.json`: facts, prompt formatting, search, session summaries. |
+| `history.py` | Every conversation turn, forever, compressed; day summaries; date phrases; prompt context (see §12). |
+| `history/` | `YYYY-MM-DD.jsonl` (today), `YYYY-MM-DD.jsonl.xz` (earlier days), `summaries.json`. Git-ignored. |
+| `sam.log`, `sam.old.log` | Everything SAM prints when started without a console (desktop icon). Git-ignored. |
 | `long_term.json`, `routines.json`, `tasks/` | Runtime data (see §24). |
 
 ### Others
@@ -322,11 +331,14 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 ## 5. Startup sequence, step by step
 
 1. **`main.py` top-level, before any import:**
+   - Only when run as SAM (not on `import main`): `--background` / `SAM_BACKGROUND=1` → stdout/stderr to `memory/sam.log`; then `core.instance.send("show")` — if a SAM already answers, it is brought to the front and this one exits (skipped after `restart()`, which sets `SAM_RESTARTING=1`).
+   - Boot guard `check_on_start()` (reverts a self-made change that stopped SAM starting).
    - On Windows, patches `subprocess.Popen` so every child process gets `CREATE_NO_WINDOW` (no flashing consoles).
    - Reconfigures stdout and stderr to UTF-8 (emoji in logs would otherwise crash non-UTF-8 consoles).
    - `core.tls.install()`: HTTPS trusts system plus certifi roots.
 2. Imports: sounddevice, numpy, google-genai, `ui.SamUI`, memory, actions helpers, core modules.
 3. **`main()`** (line 3052):
+   - Background start: wake word switched on (if the model is installed) and the window minimised; `core.instance.serve()` answers `ping` / `show` / `quit` on 127.0.0.1:47631.
    - `ui = SamUI("face.png")`: sets the UI scale (`ui_scale` config or automatic from screen height on Windows), creates the **single** `QApplication`, builds `MainWindow` and shows it. If there is no key, the window shows the **SetupOverlay**.
    - Starts the daemon thread `runner()`, then `ui.root.mainloop()` (Qt event loop) blocks the main thread.
 4. **`runner()`:**
@@ -342,7 +354,7 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
      - Wake-word state (`wake_word_enabled`), push-to-talk restore.
    - `asyncio.run(sam.run())`.
 5. **`SamLive.run()`** (line 2696):
-   - Binds the confirm gate to the UI (`show_confirm` / `hide_confirm`), memory-trim notifier, audio device rates (16 kHz in, 24 kHz out), prefetches the device list.
+   - Binds the confirm gate to the UI (`show_confirm` / `hide_confirm`), memory-trim notifier, starts the `history-summaries` thread (pack finished days, summarise up to 10 unsummarised days when online), audio device rates (16 kHz in, 24 kHz out), prefetches the device list.
    - Starts the **dashboard server** (always) and its command-relay task.
    - **Connect loop** (`while True`):
      1. `_ensure_executor()`: makes sure a 32-worker thread pool exists.
@@ -424,8 +436,9 @@ Constants are in `main.py` lines 119-189 (`SEND_SAMPLE_RATE`, `RECEIVE_SAMPLE_RA
    ```
    [CURRENT DATE & TIME]  "Right now it is: Tuesday, November 24, 2026 — 04:30 PM"
    [IDENTITY]             "Your name is X. ... ADDRESS: Always call the user 'Y'."
-                          (or: use the respectful 'sir'-equivalent of the current language)
+                          (or, with no user_name: "bhai" / his name, never "sir")
    [memory block]         identity + recent facts + [ALSO REMEMBERED] key index
+   [PAST CONVERSATIONS]   recent day summaries + last exchanges (memory/history.py)
    prompt.txt rendered    {assistant_name}, {platform} = "Windows 11",
                           {capabilities} = one line per tool (from live declarations, ≤150 chars each),
                           {limits} = generated limits (platform, vision, mic)
@@ -558,6 +571,14 @@ gemini.call(contents, tier=..., config=..., timeout_ms=...)  # full response or 
 - **Session summaries:** at session end (≥ 3 log lines) Gemini SMART writes 1-2 sentences in your language (max 280 characters, keeps 3). The next Opening briefing **pops** the latest one ("yesterday we talked about…"), so it is never repeated.
 - **UI:** the Memory panel lists every fact and lets you delete it (`forget`).
 - To wipe everything, delete `memory/long_term.json`.
+
+### Conversation history (`memory/history.py`)
+- **Every turn, forever.** `main._history_append` writes each user and assistant turn to `memory/history/<today>.jsonl` (`{"t","role","text"}`, compact JSON, text ≤ 2000 chars). Nothing is ever deleted; delete a day's file to forget it.
+- **Small.** The first write of a new day packs every earlier day to `.jsonl.xz` (LZMA preset 9e), decompresses it to check it matches, then removes the plain file. Measured: real days 112 KB → 27 KB; a synthetic heavy year (300 turns a day) 17 MB → 4 MB. Above 100 MB (`BUDGET_BYTES`) it only warns.
+- **Day summaries.** `summarize_pending()` asks `core.gemini` (FAST) for 2-3 English sentences per finished day — topics, decisions, how the user seemed to feel — into `summaries.json`. A day that fails is retried at the next start.
+- **Dates in the user's words.** `resolve_day()` handles "kal", "parso", "aaj", "5 din pehle", "2 tareekh", "pichle mahine ki 2 tareekh", "pichle se pichle mahine…", "2 November", "2/11", weekdays, ISO dates and the same in Devanagari ("पिछले महीने की 2 तारीख"). A date that would be in the future is taken from the previous month/year.
+- **Tool.** `conversation_history`: `day` (`when` = the user's words or `date`) returns that day's summary + up to 150 turns; `search` scans all history (cheap raw-text skip before JSON parsing; a heavy year 0.5-4 s); `recent`.
+- **Every session.** `_build_config` adds `[PAST CONVERSATIONS]` after the memory block: summaries of the last 14 days + the last ~3,500 characters of exchanges (3 days / 1,200 chars for the local engine), marked as data, with the instruction to continue from it and follow up.
 - ⚠️ Writes are not atomic (AUDIT C2).
 
 ---
@@ -572,7 +593,7 @@ Written only through `memory/config_manager.py` (atomic tmp+rename plus a lock; 
 | `local_only` | false | true means never use Gemini. |
 | `os_system` | auto | windows/mac/linux. |
 | `assistant_name` | "SAM" | Its name (Customise panel). |
-| `user_name` | "" | How it addresses you; empty means "sir"-equivalent. |
+| `user_name` | "" | How it addresses you; empty means "bhai" or your name, never "sir". |
 | `voice_name` | "Charon" | Charon, Puck, Kore, Fenrir or Aoede. |
 | `ui_color` | `#00d4ff` | Accent colour (hue-linked palette). |
 | `hud_style` | "face" | "face" (holographic head) or "core" (3-D reactor). |
@@ -762,6 +783,9 @@ In `run()`'s `except BaseException`:
 | `config/api_keys.json` | Key and every setting | Deleting it means the setup screen again |
 | `config/certs/` | Dashboard TLS key and certificate | Yes (regenerated) |
 | `memory/long_term.json` | Facts about you and session summaries | Yes (forgets everything) |
+| `memory/history/` | Every conversation (today plain, earlier days `.xz`) + `summaries.json` | Yes (SAM forgets what was said); one day = delete that day's file |
+| `memory/sam.log`, `sam.old.log` | SAM's output when started from the desktop icon | Yes |
+| `memory/boot_guard.json`, `.log` | Self-update boot guard state | Yes, when SAM is running fine |
 | `memory/routines.json` | Routines and quiet hours | Yes (built-ins re-seeded) |
 | `memory/tasks/` | Task checkpoints and saved pages | Yes |
 | `reports/` | Task reports (Markdown) | Yes |
@@ -770,6 +794,7 @@ In `run()`'s `except BaseException`:
 | `%LOCALAPPDATA%\ms-playwright` | Chromium and Firefox for Playwright | Re-run `playwright install` |
 | `Desktop/SamProjects/` | `dev_agent` build output | Yours |
 | Windows Task Scheduler entries | Reminders and game-update schedules | Remove in Task Scheduler |
+| Desktop and Start Menu → SAM: `SAM ON.lnk`, `SAM OFF.lnk` | The ON / OFF icons (`setup_sam.py`) | Yes (`setup_sam.py --shortcuts` makes them again) |
 
 ---
 
@@ -777,8 +802,8 @@ In `run()`'s `except BaseException`:
 
 From `requirements.txt` (✓ = used; ✗ = no file imports it in this copy):
 PyQt6 ✓ · sounddevice ✓ · numpy ✓ · google-genai ✓ · httpx ✓ · requests ✓ · certifi ✓ · beautifulsoup4 ✓ · playwright ✓ · yt-dlp ✓ · pyautogui ✓ · pyperclip ✓ · pillow ✓ · opencv-contrib-python ✓ · mediapipe ✓ (gestures) · mss ✓ · psutil ✓ · send2trash ✓ · python-pptx ✓ · fastapi ✓ · uvicorn ✓ · cryptography ✓ · python-multipart ✓ · qrcode ✓ · openpyxl ✓ · youtube-transcript-api ✓ · pygetwindow ✓ · ddgs ✓ · pdfplumber ✓ · PyPDF2 ✓ · python-docx ✓ · pynvml ✓ (deprecated; it warns) · Windows only: comtypes ✓, pycaw ✓, win10toast ✓, pywin32 ✓, wmi ✓, pywinauto ✓
-**Removed in SAM (only the missing plugins used them):** google-api-python-client · google-auth-oauthlib · tinytuya · paho-mqtt. **Added:** mediapipe, opencv-contrib-python (replaces opencv-python). **Installed for SAM but optional:** vosk (Hey Sam), faster-whisper, piper-tts (offline voice).
-**Optional, installed from the UI:** openwakeword (wake word), faster-whisper (local STT), piper-tts (local voice).
+**Removed in SAM (only the missing plugins used them):** google-api-python-client · google-auth-oauthlib · tinytuya · paho-mqtt. **Added:** mediapipe, opencv-contrib-python (replaces opencv-python). **Installed for SAM but optional:** vosk (Hey Sam), faster-whisper, piper-tts (offline voice). **Dev check:** pyflakes (skill engine lint).
+**Optional, installed from the UI:** vosk + model (wake word), faster-whisper (local STT), piper-tts (local voice).
 
 ---
 
@@ -812,7 +837,10 @@ The original MARK LVII README described ~22 plugins that **were never in the Git
 | **Use another provider only when the Gemini text quota runs out** | ⚙ → ENGINE & PROVIDERS → background requests (sidecar). |
 | **Change which apps open by nickname** | `ALIASES` in `core/appidentity.py`; the `app_name` description in `actions/open_app.py`. |
 | **Add an inline tool that needs session state** | Add it to `TOOL_DECLARATIONS` (main.py:385) and a branch in `_execute_tool` (main.py:1574). |
-| **Change wake-word sleep time** | `WAKE_SLEEP_TIMEOUT` (main.py:102). |
+| **Change wake-word sleep time** | `wake_auto_sleep_minutes` in config (0 = sleep only when told "Sam, go to sleep mode"). |
+| **Change the wake / sleep phrases** | `GRAMMAR`, `COMMAND`, `_VERIFY_RE` in `core/wake_sam.py`; `_SLEEP_RE` in `main.py`. |
+| **Change SAM's personality** | `[BROTHER]` and `[VOICE]` in `prompts/prompt.txt`; the RULES lines in `prompts/prompt_local.txt`. |
+| **Forget a day's conversation** | Delete `memory/history/<date>.jsonl(.xz)` and its line in `summaries.json`. |
 | **Change stall timeout** | `_STALL_LIMIT` (main.py:178). |
 | **Phone dashboard** | Off by default in SAM; press REMOTE, or set `dashboard_enabled: true` to start it at launch. |
 | **Add a UI signal** | See §18, "Pattern for a new cross-thread UI feature". |
