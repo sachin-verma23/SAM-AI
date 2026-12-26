@@ -271,6 +271,13 @@ class SamUI:
     def set_state(self, state: str):
         self._win._state_sig.emit(state)
 
+    def app_command(self, cmd: str) -> None:
+        """Thread-safe: 'show' | 'minimize' | 'quit' the window."""
+        try:
+            self._win._app_cmd_sig.emit(str(cmd))
+        except Exception:
+            pass
+
     def set_status(self, **values) -> None:
         """Thread-safe: update the footer status chips (ai, model, net,
         camera, wake). Only the keys given change."""

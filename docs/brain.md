@@ -49,11 +49,13 @@ SAM is SAM customised for **Sachin Verma**. Everything below is new or changed; 
 | `core/policy.py` | Which actions need the on-screen CONFIRM; `gate()` for tools, `approve_and_wait()` for background jobs |
 | `core/offline_tools.py` | The short, curated tool list the local model gets (same tool names, short schemas) |
 | `prompts/prompt_local.txt` | The short offline system prompt, with tool-call examples |
-| `core/wake_sam.py` | Offline "Hey Sam" through Vosk with a grammar and word confidence |
+| `core/wake_sam.py` | Offline "Hey Sam, wake up" through Vosk: a grammar pass, then a second free-transcript check |
+| `core/instance.py` | One SAM at a time + the desktop ON/OFF control: localhost 127.0.0.1:47631, commands `ping` / `show` / `quit` |
+| `sam_control.py` | What the desktop icons run: `start` (background, asleep) / `stop` (closes SAM properly) |
 | `core/gestures.py` | Webcam hand-gesture control (MediaPipe GestureRecognizer + swipe detection) |
-| `memory/history.py` | Every conversation turn, one JSONL file per day in `memory/history/`, keyword search |
+| `memory/history.py` | Every conversation turn, **kept forever**: today plain (`YYYY-MM-DD.jsonl`), earlier days LZMA-packed (`.jsonl.xz`, read back and checked before the plain file goes; ~4-8x smaller, a heavy year < 10 MB, budget 100 MB, nothing ever deleted). `summaries.json`: 2-3 lines per finished day (core.gemini FAST, at start, online). `resolve_day()` turns "pichle mahine ki 2 tareekh" / "kal" / "2 November" / Hindi into a date. `context_for_prompt()`: last 14 days of summaries + the last exchanges, put into every session as `[PAST CONVERSATIONS]` (smaller for the local engine). Keyword search over all history |
 | `actions/sam_settings.py` | Voice tool: `set_language`, `set_mode`, `set_lite`, `get` |
-| `actions/conversation_history.py` | Voice tool: search / recent / day of earlier conversations |
+| `actions/conversation_history.py` | Voice tool: `day` (with `when` in the user's words, or `date`; returns the summary + that day's turns) / `search` (all history) / `recent` |
 | `actions/gesture_control.py` | Voice tool: gestures on / off / status |
 | `core/self_update.py` + `actions/self_update.py` | SAM changes its own code on request: CONFIRM → git branch `sam-self/<time>` → coding agent → compile + `tests.sam_tests` → CONFIRM → apply + restart; `rollback` reverts the last one |
 | `setup_sam.py` | One-command setup after `setup.py`: offline packages, Ollama + model, voices, Whisper, Hey Sam and gesture models, tuned offline/auto settings, final report |
@@ -73,7 +75,7 @@ SAM is SAM customised for **Sachin Verma**. Everything below is new or changed; 
 | Confirmation | shutdown, restart, Wi-Fi | plus delete, overwrite, move, organise desktop, send message, package installs (close app: optional) |
 | After CONFIRM / CANCEL | result only in the activity log | SAM is told the result and says it |
 | Memory panel | view, delete | view, edit (✎), add (+), delete |
-| Wake word | "Hey Sam" (openWakeWord) | "Hey Sam" (Vosk only; the openWakeWord engine was removed) |
+| Wake word | "Hey Sam" (openWakeWord) | "Hey Sam, wake up" (Vosk only; the openWakeWord engine was removed); "Sam, go to sleep mode" sleeps |
 | Footer | engine + mic | AI (online/offline + model), NET, MIC, CAM, WAKE — live |
 | HUD | 30/20 Hz repaint | same, or 15/10 Hz with `ui_lite` |
 | Error "1007" | opened the API-key screen | only a real bad-key message does (`gemini.is_key_error`) |
@@ -107,6 +109,7 @@ Result (offline end-to-end test): warm-up ~65 s, then replies in **5–17 s**; "
 | `dashboard_port` | 8765 | HTTP port (HTTPS = +1) |
 | `confirm_actions` | see `core/policy.py` | e.g. `{"move_files": false, "close_app": true}` |
 | `wake_threshold` | 0.85 | Hey Sam word confidence; raise if it wakes by itself |
+| `wake_auto_sleep_minutes` | 0 | Minutes without speech before SAM falls asleep again; 0 = only when told "Sam, go to sleep mode" |
 | `gestures_enabled` | false | webcam gestures |
 | `gesture_actions` | see `core/gestures.py` | remap a gesture to any `computer_settings` action, `wake_sam`, or `""` |
 | `ui_lite` | false | slower HUD repaint to save CPU |
@@ -137,16 +140,18 @@ Say what you want added or changed ("apne code mein … badlo"). **No CONFIRM** 
 | `2966f98` | Gesture status fix: `GestureController.stop()` sets status `off` at once, clears a `_running` flag and joins the thread (≤1 s); `running()` needs both the flag and a live thread; `gesture_control off` also pushes `set_status(camera="off")` so the footer chip turns off immediately. |
 | `96f0f8d` | (by hand, not SAM) Primary skill `prompts/skill-creation.primary.md`; `create_skill` no longer asks CONFIRM, a safety scan (`_FORBIDDEN`) is the gate. |
 | `4ce971f` | `sam_skills/startup_sachin_tasks.py` — first version had three made-up tasks and was never called at startup; fixed in the project scan (see [FIX_REPORT.md](FIX_REPORT.md)): it now shows real upcoming reminders and unfinished background tasks, and the Opening briefing routine runs it with news off. |
-| `643fa03` | `sam_skills/sleep_mode.py`: "go to sleep mode" → `user32.LockWorkStation()`, then shows "Sleep Mode — System locked." in the content panel. No CONFIRM (locking is harmless). |
+| `643fa03` | `sam_skills/sleep_mode.py`: locks the PC (`user32.LockWorkStation()`). Since 2026-12-26 it answers "PC lock karo"; "Sam, go to sleep mode" now puts SAM itself to sleep (see §20). |
 
 ### Voice commands added
 - "ab se Hindi / English / Hinglish mein baat karo", "jo bhasha main bolun usi mein jawab do" → `sam_settings set_language`
 - "offline mode", "online mode", "auto mode" → `sam_settings set_mode`
 - "lite mode on karo" → `sam_settings set_lite`
-- "kal humne kya baat ki thi?", "maine folder ka naam kya bataya tha?" → `conversation_history`
+- "kal humne kya baat ki thi?", "pichle mahine ki 2 tareekh ko kya baat hui?", "maine folder ka naam kya bataya tha?" → `conversation_history`
+- Personality (`prompts/prompt.txt` `[BROTHER]`): a brother, not a service — answers the feeling first when the user is low, follows up on what he was worried about, fits advice to his situation, saves worries/plans with save_memory; calls him "bhai" (never "sir") unless `user_name` is set; Tele-MANAS 14416 / 112 if he sounds hopeless
 - "gestures on / off karo", "kaun se gestures hain?" → `gesture_control`
 - "apne code mein … jodo / badlo", "apply kar do", "pichla code change wapas lo" → `self_update`
-- "nayi skill banao jo …" → `create_skill` · "meri skills dikhao / X skill theek karo / X skill push karo / X skill hata do" → `manage_skill` · "SAM restart karo" → `restart_sam` · "go to sleep mode" → `sleep_mode`
+- "nayi skill banao jo …" → `create_skill` · "meri skills dikhao / X skill theek karo / X skill push karo / X skill hata do" → `manage_skill` · "SAM restart karo" → `restart_sam` · "PC lock karo" → `sleep_mode`
+- "Hey Sam, wake up" → SAM wakes · "Sam, go to sleep mode" / "Sam so jao" → SAM sleeps (handled in main.py, not by the model)
 
 ---
 
@@ -168,6 +173,7 @@ Say what you want added or changed ("apne code mein … badlo"). **No CONFIRM** 
 cd "c:\Users\Lenovo\Desktop\Projects\SAM AI"
 .\.venv\Scripts\python.exe main.py
 ```
+- **Without VS Code:** the desktop icons **SAM ON** (Ctrl+Alt+S) and **SAM OFF** (Ctrl+Alt+X), made by `python setup_sam.py --shortcuts` (also in Start Menu → SAM). ON runs `pythonw sam_control.py start` → `main.py --background`: no console, window minimised, wake word on, **asleep** until "Hey Sam, wake up". OFF closes SAM properly (session summary saved). Pressing ON while SAM runs only brings the window up. With no console, everything SAM prints goes to `memory/sam.log` (rotated to `sam.old.log` past 5 MB).
 - `.venv` was created with **Python 3.14.7** (`py -3.14 -m venv .venv`) and filled with `setup.py`. Supported range: 3.11–3.13, so 3.12 or 3.13 is safer.
 - `setup.py` runs `pip install -r requirements.txt` (with OS markers) and `python -m playwright install chromium firefox`, then checks `core/face_model.obj`.
 - First launch: the setup overlay asks for a **Gemini API key** (from https://aistudio.google.com/apikey) and saves it to `config/api_keys.json`.
@@ -703,7 +709,9 @@ Other uses: **sidecar** (one-shot calls go to another model when Gemini's text q
 
 ## 20. Wake word, push-to-talk, echo guard, lip-sync
 
-- **Wake word** (`core/wake_word.py` → `core/wake_sam.py`): SAM listens for **"Hey Sam"** with Vosk (grammar "hey sam / hi sam / okay sam", model `models/vosk-model-small-en-in-0.4`), on its own thread, mic frames pushed by a queue. While asleep **nothing is streamed** to Gemini. Wake by saying "Hey Sam", pressing WAKE NOW, holding the push-to-talk key, or a remote command. Auto-sleeps after 120 s with no speech. Installed with one click from CONTROLS.
+- **Wake word** (`core/wake_word.py` → `core/wake_sam.py`): SAM listens for **"Hey Sam, wake up"** (also "Hi / Okay Sam, wake up") with Vosk (model `models/vosk-model-small-en-in-0.4`), on its own thread, mic frames pushed by a queue. "Hey Sam" alone, or anything else, does **not** wake it. Two passes: the grammar recogniser must hear `<hey|hi|okay> sam wake up` with confidence ≥ `wake_threshold`, then the last 3 s of audio are re-heard with **no** grammar and that transcript must contain "sam … wake up" (the grammar pass alone hears "hey man, wake up" as the command at full confidence). Synthetic test: 8/8. While asleep **nothing is streamed** to Gemini and any tool call left over is refused. Also wakes by WAKE NOW, push-to-talk, or a remote command.
+- **Sleep:** "Sam, go to sleep mode", "sleep mode", "Sam so jao" (also in Devanagari) — matched by `_SLEEP_RE` in `main.py` on the user's own transcript, so it works every time without the model. Auto-sleep is **off** by default (`wake_auto_sleep_minutes`, 0 = never). While asleep Gemini closes the idle session every few minutes ("client inactivity"); SAM reconnects quietly (`_is_idle_close`).
+- **Started asleep:** the startup routines (opening briefing) are held back and run once on the first wake (`RoutineEngine.woke()`).
 - **Push-to-talk** (`core/hotkey.py`): Ctrl+Space; global on Windows (polls `GetAsyncKeyState` 30 times a second), window-only elsewhere. With a local engine, the key release ends the turn.
 - **Echo guard** (`core/echo.py`): compares band energies of the mic against what is playing and calibrates itself. Used only for the echo tail; voice barge-in is disabled.
 - **Lip-sync:** audio formants (timing and vowels) plus transcript visemes (`core/viseme.py`, which knows closures such as m, b and p), scheduled against the real playback time. About 50 shapes a second. Biased to lead the audio slightly, never lag.

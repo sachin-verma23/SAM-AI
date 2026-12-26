@@ -353,25 +353,99 @@ def test_memory_edit_and_history() -> None:
             mm.MEMORY_PATH, history.HISTORY_DIR = real_mem, real_hist
 
 
+def test_history_forever_small_and_by_date() -> None:
+    section("Every conversation kept forever, compressed, findable by date")
+    from datetime import date, datetime, timedelta
+    from memory import history
+    import main
+    real = history.HISTORY_DIR
+    with tempfile.TemporaryDirectory() as td:
+        history.HISTORY_DIR = Path(td) / "history"
+        try:
+            today = date.today()
+            old = today - timedelta(days=400)
+            history.append("user", "Bhai interview ki tension ho rahi hai, kal Infosys ka round hai",
+                           when=datetime.combine(old, datetime.min.time()))
+            history.append("assistant", "Tension mat le bhai, tu taiyar hai. Kal subah ek baar revise kar lena.",
+                           when=datetime.combine(old, datetime.min.time()))
+            for i in range(200):
+                history.append("assistant" if i % 2 else "user",
+                               f"Turn {i}: volume kam karo, chrome kholo, aaj office mein kaam bahut tha",
+                               when=datetime.combine(today - timedelta(days=1), datetime.min.time()))
+            history.append("user", "Aaj ki baat", when=datetime.now())
+            names = sorted(p.name for p in history.HISTORY_DIR.iterdir())
+            check(f"{old.isoformat()}.jsonl.xz" in names, "a day 400 days old is kept (compressed, not deleted)")
+            check(f"{today.isoformat()}.jsonl" in names, "today stays plain text")
+            y = (today - timedelta(days=1)).isoformat()
+            raw = sum(len(json.dumps(r, ensure_ascii=False)) for r in history.on_day(y, limit=999))
+            packed = (history.HISTORY_DIR / f"{y}.jsonl.xz").stat().st_size
+            check(packed * 5 < raw, f"a finished day is compressed ({raw} -> {packed} bytes)")
+            check(len(history.on_day(y, limit=999)) == 200, "a compressed day reads back whole")
+            hits = history.search("Infosys interview")
+            check(hits and "Infosys" in hits[0]["text"], "search covers all history, not 30 days")
+
+            t = date(2026, 12, 26)
+            for said, want in (("pichle mahine ki 2 tareekh", date(2026, 11, 2)),
+                               ("पिछले महीने की 2 तारीख", date(2026, 11, 2)),
+                               ("kal", date(2026, 12, 25)), ("parso", date(2026, 12, 24)),
+                               ("2 november", date(2026, 11, 2)), ("28 tareekh", date(2026, 11, 28)),
+                               ("5 din pehle", date(2026, 12, 21)), ("2026-11-24", date(2026, 11, 24))):
+                check(history.resolve_day(said, t) == want, f"'{said}' -> {want}")
+            check(history.resolve_day("hello there", t) is None, "no date in the words -> None")
+
+            from actions.conversation_history import conversation_history
+            out = conversation_history({"action": "day", "date": old.isoformat()})
+            check("Infosys" in out and old.isoformat() in out, "the tool returns that exact day")
+            out = conversation_history({"action": "day", "when": "kal"})
+            check(y in out and "Turn 0" in out, "the tool understands 'kal'")
+
+            asked = []
+            made = history.summarize_pending(lambda p: (asked.append(p), "Sachin was nervous about an Infosys interview.")[1])
+            check(made == 2 and history.summaries().get(old.isoformat(), "").startswith("Sachin"),
+                  "finished days get a short summary")
+            check(history.summarize_pending(lambda p: "x") == 0, "a day is summarised only once")
+            check(history.summarize_pending(lambda p: None, today=today + timedelta(days=5)) == 0,
+                  "no model answer -> no summary, no crash")
+            out = conversation_history({"action": "day", "date": old.isoformat()})
+            check("Summary of" in out, "the day's summary comes with it")
+
+            history.save_summary(y, "Sachin had a long day at the office.")
+            ctx = main._past_conversations()
+            check("PAST CONVERSATIONS" in ctx and "long day at the office" in ctx and "Aaj ki baat" in ctx,
+                  "every session starts with recent summaries and the last exchanges")
+            check(len(main._past_conversations(local=True)) < len(ctx), "the local engine gets a shorter block")
+        finally:
+            history.HISTORY_DIR = real
+    prompt = (ROOT / "prompts" / "prompt.txt").read_text(encoding="utf-8")
+    check("[BROTHER]" in prompt and "feeling first" in prompt and "situation" in prompt,
+          "the prompt: a brother who answers the feeling and fits help to his situation")
+
+
 # ── Phase 7 ──────────────────────────────────────────────────────────────────
 
 def test_wake_word_hey_sam() -> None:
-    section("Wake word 'Hey Sam'")
+    section("Wake word 'Hey Sam, wake up'")
     from core import wake_word, wake_sam
     with _TempConfig() as cm:
-        check(wake_word.wake_phrase() == "Hey Sam", "hints say 'Hey Sam'")
+        check(wake_word.wake_phrase() == "Hey Sam, wake up", "hints say 'Hey Sam, wake up'")
         cm.update_config(wake_threshold=0.9)
         check(abs(wake_word._threshold() - 0.9) < 1e-9, "the threshold is configurable")
 
-    def res(*pairs):
-        return {"result": [{"word": w, "conf": c} for w, c in pairs]}
+    def res(*words, conf=0.95):
+        return {"result": [{"word": w, "conf": conf} for w in words]}
     T = wake_sam.DEFAULT_THRESHOLD
-    check(wake_sam.wake_in(res(("hey", 1.0), ("sam", 0.95)), T), "'hey sam' wakes it")
-    check(wake_sam.wake_in(res(("hi", 0.9), ("sam", 0.9), ("[unk]", 1)), T), "'hi sam ...' wakes it")
-    check(not wake_sam.wake_in(res(("sam", 1.0)), T), "a lone 'sam' does not")
-    check(not wake_sam.wake_in(res(("hey", 1.0), ("[unk]", 1.0)), T), "'hey' + something else does not")
-    check(not wake_sam.wake_in(res(("hey", 0.5), ("sam", 0.6)), T), "a low-confidence match does not")
-    check(not wake_sam.wake_in(res(("sam", 1.0), ("hey", 1.0)), T), "the words must be in order")
+    check(wake_sam.wake_in(res("hey", "sam", "wake", "up"), T), "'hey sam wake up' wakes it")
+    check(wake_sam.wake_in(res("hi", "sam", "wake", "up"), T), "'hi sam wake up' wakes it")
+    check(not wake_sam.wake_in(res("hey", "sam"), T), "'hey sam' alone does not")
+    check(not wake_sam.wake_in(res("hey", "sam", "[unk]"), T), "'hey sam' + anything else does not")
+    check(not wake_sam.wake_in(res("sam", "wake", "up"), T), "'sam wake up' without 'hey' does not")
+    check(not wake_sam.wake_in(res("hey", "sam", "wake", "up", conf=0.5), T),
+          "a low-confidence match does not")
+    check(wake_sam.verify_text("hey sam wake up") and wake_sam.verify_text("hi sam wake up"),
+          "second check: the free transcript of the phrase passes")
+    check(not wake_sam.verify_text("heyman wake up") and not wake_sam.verify_text("hey sam")
+          and not wake_sam.verify_text("please wake up the system"),
+          "second check: 'hey man wake up', 'hey sam', 'wake up the system' fail")
 
     if wake_sam.is_ready():
         hits = []
@@ -380,6 +454,98 @@ def test_wake_word_hey_sam() -> None:
         det.stop()
     else:
         print("  SKIP  Vosk model not downloaded")
+
+
+def test_background_start_and_sleep() -> None:
+    section("Desktop ON/OFF, background start, 'Sam, go to sleep mode'")
+    import socket
+    import time as _time
+    import types as _types
+    import main
+    check(not main._BACKGROUND, "importing main.py does not start or redirect anything")
+
+    for said in ("Sam, go to sleep mode", "sam go to sleep mode", "sleep mode",
+                 "Sam so jao", "सैम सो जाओ", "स्लीप मोड"):
+        check(main._SLEEP_RE.search(said), f"sleep phrase: {said!r}")
+    for said in ("what time is it", "Sam, open YouTube", "I could not sleep last night",
+                 "hey sam wake up"):
+        check(not main._SLEEP_RE.search(said), f"not a sleep phrase: {said!r}")
+
+    slept = []
+    fake = _types.SimpleNamespace(_wake_enabled=True, _awake=True,
+                                  sleep=lambda reason="": slept.append(reason))
+    main.SamLive._note_user_words(fake, "Sam, go to sleep mode")
+    check(len(slept) == 1, "awake + 'Sam, go to sleep mode' puts SAM to sleep")
+    fake._awake = False
+    main.SamLive._note_user_words(fake, "Sam, go to sleep mode")
+    check(len(slept) == 1, "asleep, it is not put to sleep again")
+
+    inner = ConnectionError("received 1008 (policy violation) Session closed due to client inactivity.")
+    try:
+        try:
+            raise inner
+        except ConnectionError:
+            raise RuntimeError("1008 None.")
+    except RuntimeError as chained:
+        group = BaseExceptionGroup("unhandled errors in a TaskGroup", [chained])
+    check(main._is_idle_close(group), "Gemini's idle close is recognised inside a TaskGroup error")
+    check(not main._is_idle_close(BaseExceptionGroup("g", [ValueError("bug")])),
+          "an ordinary error is not taken for an idle close")
+
+    import asyncio
+    fake = _types.SimpleNamespace(_wake_enabled=True, _awake=False,
+                                  ui=_types.SimpleNamespace(set_state=lambda s: None))
+    fc = _types.SimpleNamespace(name="open_app", args={"app_name": "notepad"}, id="1")
+    resp = asyncio.run(main.SamLive._execute_tool(fake, fc))
+    check("asleep" in str(resp.response.get("result")), "asleep, a tool call does nothing")
+
+    # Single instance + ON/OFF control, on a spare port (a real SAM may be running).
+    from core import instance
+    import sam_control
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        spare = probe.getsockname()[1]
+    real_port = instance.PORT
+    instance.PORT = spare
+    try:
+        check(instance.send("ping") is None, "no SAM running: ping gets no answer")
+        check(sam_control.stop() == "SAM is not running.", "SAM OFF with nothing running says so")
+        got = []
+        check(instance.serve(lambda c: "pong" if c == "ping" else (got.append(c), "ok")[1],
+                             log=lambda m: None), "the control server starts")
+        _time.sleep(0.2)
+        check(instance.running(), "ping -> pong")
+        check(instance._bind() is None, "a second SAM cannot take the port (one SAM at a time)")
+        check(not instance.serve(lambda c: "x", log=lambda m: None), "a second server refuses")
+        check(sam_control.start() == "SAM is already running." and got[-1:] == ["show"],
+              "SAM ON while running brings the window up instead of a second SAM")
+        check(sam_control.stop() == "SAM is closing." and got[-1:] == ["quit"],
+              "SAM OFF sends quit")
+        check(instance.send("rm -rf") == "unknown", "unknown commands are refused")
+    finally:
+        instance.PORT = real_port
+
+    # Started asleep: the startup briefing waits for the first wake.
+    from core.routines.engine import RoutineEngine
+    said = []
+    host = _types.SimpleNamespace(say=lambda t: said.append(t), ready=lambda: True,
+                                  log=lambda m: None)
+    with tempfile.TemporaryDirectory() as td:
+        eng = RoutineEngine(Path(td) / "routines.json", host, autostart=False, log=lambda m: None)
+        eng.add("brief", "say", text="good morning", trigger={"type": "startup"})
+        eng.session_started(awake=False)
+        eng.tick()
+        check("good morning" not in said, "started asleep: the startup routine does not run")
+        eng.woke()
+        eng.tick()
+        check(said.count("good morning") == 1, "first wake: it runs once")
+        eng.woke()
+        eng.tick()
+        check(said.count("good morning") == 1, "later wakes do not repeat it")
+
+    src = (ROOT / "setup_sam.py").read_text(encoding="utf-8")
+    check("SAM ON" in src and "SAM OFF" in src and "sam_control.py" in src,
+          "setup_sam.py makes the SAM ON / SAM OFF desktop icons")
 
 
 # ── Phase 8 ──────────────────────────────────────────────────────────────────
@@ -1037,7 +1203,9 @@ TESTS = [
     test_confirmation_policy,
     test_offline_engine_is_light,
     test_memory_edit_and_history,
+    test_history_forever_small_and_by_date,
     test_wake_word_hey_sam,
+    test_background_start_and_sleep,
     test_gestures,
     test_setup_script_on_a_fresh_install,
     test_self_update,

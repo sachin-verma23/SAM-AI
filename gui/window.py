@@ -112,6 +112,7 @@ class MainWindow(QMainWindow):
     _log_sig        = pyqtSignal(str)
     _gesture_sig    = pyqtSignal()        # SAM: repaint the gesture button
     _status_sig     = pyqtSignal(dict)    # SAM: live status for the footer chips
+    _app_cmd_sig    = pyqtSignal(str)     # SAM: show / minimize / quit (desktop ON-OFF icons)
     _state_sig      = pyqtSignal(str)
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _codejob_sig    = pyqtSignal(object)     # dev_agent job state — live coding panel
@@ -412,6 +413,7 @@ class MainWindow(QMainWindow):
         self._log_sig.connect(self._log.append_log)
         self._gesture_sig.connect(self._refresh_gesture_btn)
         self._status_sig.connect(self._on_live_status)
+        self._app_cmd_sig.connect(self._on_app_command)
         self._state_sig.connect(self._apply_state)
         self._content_sig.connect(self._show_content)
         self._codejob_sig.connect(self._show_code_job)
@@ -1367,6 +1369,18 @@ class MainWindow(QMainWindow):
             self._row_engine.set_value(engine, "PRI")
             self._row_voice.set_value(voice)
         self._refresh_status_strip()
+
+    def _on_app_command(self, cmd: str) -> None:
+        """Qt thread. 'show' brings the window forward, 'minimize' sends it to
+        the taskbar, 'quit' closes it — the normal exit path (summary, engines)."""
+        if cmd == "show":
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        elif cmd == "minimize":
+            self.showMinimized()
+        elif cmd == "quit":
+            self.close()
 
     def _on_live_status(self, values: dict) -> None:
         """SAM: status pushed from the conversation thread (engine, network,

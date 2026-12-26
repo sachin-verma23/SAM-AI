@@ -26,7 +26,8 @@ SAMPLE_RATE = 16000
 
 def wake_phrase() -> str:
     """What the user says to wake the assistant — for every on-screen hint."""
-    return "Hey Sam"
+    from core import wake_sam
+    return wake_sam.PHRASE
 
 
 def _threshold() -> float:

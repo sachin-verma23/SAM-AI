@@ -61,10 +61,12 @@ SLIM: list[dict] = [
      "description": "Look up something stored about the user. query empty = everything.",
      "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}}},
     {"name": "conversation_history",
-     "description": "What was said in earlier conversations. action=search with query, "
-                    "or action=recent with days (1 = today).",
+     "description": "What was said in earlier conversations. action=day with when (the "
+                    "user's words, e.g. 'kal', 'pichle mahine ki 2 tareekh'), action=search "
+                    "with query, or action=recent with days (1 = today).",
      "parameters": {"type": "OBJECT", "properties": {
-         "action": {"type": "STRING"}, "query": {"type": "STRING"}, "days": {"type": "INTEGER"}},
+         "action": {"type": "STRING"}, "when": {"type": "STRING"},
+         "query": {"type": "STRING"}, "days": {"type": "INTEGER"}},
          "required": ["action"]}},
     {"name": "reminder",
      "description": "Set a reminder. date YYYY-MM-DD, time HH:MM (24h), message.",

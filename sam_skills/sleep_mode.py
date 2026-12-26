@@ -5,8 +5,9 @@ import threading
 PLUGIN = {
     "name": "sleep_mode",
     "description": (
-        "Locks the Windows workstation and displays a visual 'sleep' message "
-        "when user asks to 'go to sleep mode'."
+        "Locks the Windows PC (the lock screen, like Win+L) when the user asks to "
+        "lock the computer ('PC lock karo', 'lock my computer'). NOT for 'Sam, go to "
+        "sleep mode' — that puts SAM itself to sleep and needs no tool."
     ),
     "parameters": {
         "type": "OBJECT",

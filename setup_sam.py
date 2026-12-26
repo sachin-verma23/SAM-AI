@@ -18,13 +18,15 @@ run again at any time):
        wake-word model, the hand-gesture model
     4. Settings: offline + auto mode exactly as tuned on the main laptop
        (prompt-format tools, warm-up friendly limits)
-    5. A final check, with a short report of what is ready
+    5. Desktop icons "SAM ON" and "SAM OFF" (Windows; also in the Start menu)
+    6. A final check, with a short report of what is ready
 
 Options:
     --yes            answer "yes" to every question (non-interactive)
     --skip-ollama    do not install / start / pull Ollama
     --skip-models    do not download voices or models
     --model NAME     the Ollama model to use (default llama3.2:3b)
+    --shortcuts      only (re)create the desktop ON / OFF icons
 
 It never prints or changes your Gemini API key.
 """
@@ -322,7 +324,60 @@ def write_settings(model: str) -> None:
            "already saved" if key_set else "SAM will ask for it on first launch")
 
 
-# ── 5. report ────────────────────────────────────────────────────────────────
+# ── 5. desktop icons ─────────────────────────────────────────────────────────
+
+SHORTCUTS = (
+    # name, sam_control.py argument, global hotkey, what it says on hover
+    ("SAM ON", "start", "CTRL+ALT+S", "Start SAM in the background — then say 'Hey Sam, wake up'"),
+    ("SAM OFF", "stop", "CTRL+ALT+X", "Close SAM"),
+)
+
+
+def create_shortcuts() -> None:
+    """Desktop + Start menu icons that run sam_control.py with pythonw (no
+    console). Windows shortcuts carry the hotkey themselves, so nothing has to
+    run in the background for Ctrl+Alt+S to start SAM."""
+    step("5. Desktop icons")
+    if sys.platform != "win32":
+        record("Desktop icons", True, "Windows only — start SAM with: python sam_control.py start")
+        return
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    pyw = pyw if pyw.exists() else Path(sys.executable)
+    icon = ROOT / "config" / "sam.ico"
+
+    def q(value) -> str:                 # a PowerShell single-quoted string
+        return "'" + str(value).replace("'", "''") + "'"
+    ps = ["$sh = New-Object -ComObject WScript.Shell",
+          "$folders = @([Environment]::GetFolderPath('Desktop'), "
+          "(Join-Path ([Environment]::GetFolderPath('Programs')) 'SAM'))",
+          "New-Item -ItemType Directory -Force -Path $folders[1] | Out-Null"]
+    for i, (name, arg, hotkey, tip) in enumerate(SHORTCUTS):
+        args = '"' + str(ROOT / "sam_control.py") + '" ' + arg
+        ps += ["foreach ($f in $folders) {",
+               f"  $l = $sh.CreateShortcut((Join-Path $f {q(name + '.lnk')}))",
+               f"  $l.TargetPath = {q(pyw)}",
+               f"  $l.Arguments = {q(args)}",
+               f"  $l.WorkingDirectory = {q(ROOT)}",
+               f"  $l.IconLocation = {q(str(icon) + ',0')}",
+               f"  $l.Description = {q(tip)}",
+               # one hotkey per name: only the desktop copy carries it
+               f"  if ($f -eq $folders[0]) {{ $l.Hotkey = {q(hotkey)} }}",
+               "  $l.Save()",
+               "}"]
+    ps.append("Write-Output ([Environment]::GetFolderPath('Desktop'))")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                        "; ".join(ps)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    desktop = Path((r.stdout or "").strip().splitlines()[-1]) if r.stdout.strip() else None
+    ok = r.returncode == 0 and desktop is not None and all(
+        (desktop / f"{n}.lnk").exists() for n, *_ in SHORTCUTS)
+    record("Desktop icons SAM ON / SAM OFF", ok,
+           "" if ok else (r.stderr or r.stdout).strip()[-200:])
+    if ok:
+        say(f"   Desktop: 'SAM ON' (Ctrl+Alt+S) and 'SAM OFF' (Ctrl+Alt+X) in {desktop}")
+
+
+# ── 6. report ────────────────────────────────────────────────────────────────
 
 def report() -> int:
     step("Summary")
@@ -334,7 +389,8 @@ def report() -> int:
         say("Some steps did not finish. Fix the ❌ lines above (most often: no internet,")
         say("or Ollama not installed) and run this script again — finished steps are skipped.")
     else:
-        say("All set. Start SAM with:   .\\.venv\\Scripts\\python.exe main.py")
+        say("All set. Start SAM with the desktop icon 'SAM ON' (or Ctrl+Alt+S), then say")
+        say("'Hey Sam, wake up'. 'Sam, go to sleep mode' puts it back to sleep; 'SAM OFF' closes it.")
         say("Online it uses Gemini; when the internet drops it switches to the local AI")
         say("(about a minute to warm up, then 5–20 s per reply on a laptop CPU).")
     return 1 if bad else 0
@@ -346,7 +402,11 @@ def main() -> int:
     ap.add_argument("--skip-ollama", action="store_true")
     ap.add_argument("--skip-models", action="store_true")
     ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--shortcuts", action="store_true", help="only create the desktop icons")
     args = ap.parse_args()
+    if args.shortcuts:
+        create_shortcuts()
+        return report()
 
     say("SAM setup — offline AI, voices, wake word, gestures and settings")
     check_environment()
@@ -356,6 +416,7 @@ def main() -> int:
     if not args.skip_models:
         download_models()
     write_settings(args.model)
+    create_shortcuts()
     return report()
 
 

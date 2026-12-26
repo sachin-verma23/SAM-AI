@@ -20,7 +20,7 @@ py -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-`setup_sam.py` installs everything else SAM uses — Ollama and the `llama3.2:3b` model, Whisper, the Hindi/English voices, the "Hey Sam" and gesture models — and writes the tuned offline + auto settings. It is safe to run again; finished steps are skipped. Options: `--yes` (no questions), `--skip-ollama`, `--skip-models`.
+`setup_sam.py` installs everything else SAM uses — Ollama and the `llama3.2:3b` model, Whisper, the Hindi/English voices, the "Hey Sam" and gesture models — and writes the tuned offline + auto settings. It is safe to run again; finished steps are skipped. It also puts **SAM ON** / **SAM OFF** icons on the desktop (`--shortcuts` makes only those). Options: `--yes` (no questions), `--skip-ollama`, `--skip-models`, `--shortcuts`.
 
 On first launch, paste a free Gemini API key (from https://aistudio.google.com/apikey). It is saved locally in `config/api_keys.json`, which git ignores.
 
@@ -36,8 +36,10 @@ Self-tests (no network or key needed):
 |---|---|
 | 🗣️ Voice | Hindi, English and Hinglish. Choose with "ab se Hinglish mein baat karo" or leave it on auto |
 | 🌐 Online + offline | Gemini Live while online; Ollama (llama3.2:3b) + Whisper + Piper offline, switched automatically |
-| 🎙️ Wake word | "Hey Sam" (offline, Vosk). Turn it on in ⚙ → CONTROLS → WAKE WORD |
-| 🧠 Memory | Remembers facts and every conversation locally; view, edit, add and delete in the memory panel |
+| 🎙️ Wake / sleep | "Hey Sam, wake up" wakes SAM, "Sam, go to sleep mode" puts it to sleep (offline, Vosk). Asleep, nothing else wakes it |
+| 🖱️ Desktop ON / OFF | **SAM ON** (Ctrl+Alt+S) starts SAM in the background, asleep; **SAM OFF** (Ctrl+Alt+X) closes it. Made by `setup_sam.py`; log in `memory/sam.log` |
+| 🧠 Memory | Remembers facts and **every conversation, forever**, locally and compressed (a year stays far under 100 MB). Ask "pichle mahine ki 2 tareekh ko kya baat hui?" and it looks up that exact day. Facts can be viewed, edited and deleted in the memory panel |
+| 🤝 Like a brother | Picks up from your earlier conversations, notices how you feel and supports you, and fits help to your situation |
 | 🖥️ PC control | Apps, files, volume, brightness, media, windows, browser, reminders, routines |
 | ✅ Safety | Delete, overwrite, move, send message, shutdown and installs wait for your CONFIRM on screen |
 | ✋ Gestures | Webcam hand gestures for media, volume and navigation (off by default) |

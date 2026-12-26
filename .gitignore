@@ -31,6 +31,8 @@ memory/history/
 memory/*.broken-*
 memory/boot_guard.json
 memory/boot_guard.log
+memory/sam.log
+memory/sam.old.log
 config/*.broken-*
 reports/
 uploads/

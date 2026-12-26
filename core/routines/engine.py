@@ -80,6 +80,7 @@ class RoutineEngine:
         self._session_at: float | None = None
         self._startup_awake = False
         self._startup_done: set[str] = set()
+        self._startup_skipped: set[str] = set()   # came up asleep: run on first wake
         self._idle_last: dict[str, float] = {}
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -155,6 +156,18 @@ class RoutineEngine:
         if self._session_at is None:
             self._session_at = self._mono()
             self._startup_awake = bool(awake)
+        self._wake.set()
+
+    def woke(self) -> None:
+        """SAM woke up. If it came up asleep (started from the desktop icon), the
+        startup routines it skipped — the briefing — run now, once."""
+        with self._lock:
+            if not self._startup_skipped:
+                return
+            self._startup_done -= self._startup_skipped
+            self._startup_skipped.clear()
+            self._startup_awake = True
+            self._session_at = self._mono()
         self._wake.set()
 
     def _loop(self) -> None:
@@ -328,6 +341,7 @@ class RoutineEngine:
                     continue
                 if not self._startup_awake:
                     self._startup_done.add(r["id"])
+                    self._startup_skipped.add(r["id"])
                 elif ready:
                     self._startup_done.add(r["id"])
                     self._fire(r)
