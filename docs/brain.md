@@ -59,7 +59,7 @@ SAM is SAM customised for **Sachin Verma**. Everything below is new or changed; 
 | `actions/gesture_control.py` | Voice tool: gestures on / off / status |
 | `core/self_update.py` + `actions/self_update.py` | SAM changes its own code on request: CONFIRM → git branch `sam-self/<time>` → coding agent → compile + `tests.sam_tests` → CONFIRM → apply + restart; `rollback` reverts the last one |
 | `setup_sam.py` | One-command setup after `setup.py`: offline packages, Ollama + model, voices, Whisper, Hey Sam and gesture models, tuned offline/auto settings, SAM ON / SAM OFF desktop icons (`--shortcuts` for only those), final report |
-| `tests/sam_tests.py` | Self-test for every SAM change: `python -m tests.sam_tests` (294 checks) |
+| `tests/sam_tests.py` | Self-test for every SAM change: `python -m tests.sam_tests` (336 checks) |
 | `models/` (git-ignored) | `vosk-model-small-en-in-0.4/` (36 MB) and `gesture_recognizer.task` (8 MB) |
 
 ### Changed behaviour
@@ -110,7 +110,8 @@ Result (offline end-to-end test): warm-up ~65 s, then replies in **5–17 s**; "
 | `providers.creds["openai_compat@ollama"].tool_format` | `prompt` | prompt-format tools for the slow CPU |
 | `dashboard_enabled` | false | start the phone dashboard at launch |
 | `dashboard_port` | 8765 | HTTP port (HTTPS = +1) |
-| `confirm_actions` | see `core/policy.py` | e.g. `{"move_files": false, "close_app": true}` |
+| `confirm_actions` | see `core/policy.py` | e.g. `{"move_files": false, "close_app": true}`. **On this PC:** `{"send_whatsapp": false}` — WhatsApp messages go without asking (owner, 2026-12-26) |
+| `startup_greeting_only` | true | On start / first wake SAM says only "Sachin bhai, good evening, kaise ho?" (morning 4–12, afternoon 12–17, else evening); false = the full opening briefing |
 | `wake_threshold` | 0.85 | Hey Sam word confidence; raise if it wakes by itself |
 | `barge_in` | true | Talking over SAM stops it and it listens |
 | `voice_check_wake` | true | Once a voice profile exists, only the owner's voice wakes SAM |
@@ -171,7 +172,7 @@ Say what you want added or changed ("apne code mein … badlo"). **No CONFIRM** 
 - **Window:** PyQt6 "command-center" HUD with a 3-D reactor core or a holographic face that lip-syncs.
 - **Platforms:** Windows, macOS and Linux (X11 works fully; Wayland blocks input and capture).
 - **Licence:** CC BY-NC 4.0, so personal or non-commercial use only.
-- **Size:** about 60,100 lines of Python across 127 files. Biggest files: `main.py` (4,180), `gui/window.py` (3,139), `core/cloud.py` (2,933), `core/screenview.py` (2,225).
+- **Size:** about 60,700 lines of Python across 130 files. Biggest files: `main.py` (4,235), `gui/window.py` (3,193), `core/cloud.py` (2,933), `core/screenview.py` (2,225).
 
 ---
 
@@ -186,7 +187,7 @@ cd "c:\Users\Lenovo\Desktop\Projects\SAM AI"
 - `setup.py` runs `pip install -r requirements.txt` (with OS markers) and `python -m playwright install chromium firefox`, then checks `core/face_model.obj`.
 - First launch: the setup overlay asks for a **Gemini API key** (from https://aistudio.google.com/apikey) and saves it to `config/api_keys.json`.
 - Stop it by saying "shut down" or "goodbye" (`shutdown_sam` tool), by closing the window, or with Ctrl+C in the terminal.
-- Self-test (no network or key needed): `.\.venv\Scripts\python.exe -m providers._tests` (105/105) and `.\.venv\Scripts\python.exe -m tests.sam_tests` (294/294).
+- Self-test (no network or key needed): `.\.venv\Scripts\python.exe -m providers._tests` (105/105) and `.\.venv\Scripts\python.exe -m tests.sam_tests` (336/336).
 
 ---
 
@@ -267,13 +268,13 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `background_monitor.py` | (helpers) topic watch for `manage_monitor` | 159 |
 | `voice_profile.py` | `voice_profile` — learn / status / lock_on / lock_off / wake_check_on / wake_check_off / reset the owner's voice | 109 |
 | `lessons.py` | `lessons` — search / add / adapted (what SAM fixed on its own) | 69 |
-| `whatsapp.py` | `whatsapp` — WhatsApp **desktop** app: list_chats (names, unread, last message), open_chat by index ("pehli chat" = 1, -1 = last) or name (search box), current. Reads Windows UI Automation (breadth-first, each node once: ~0.3 s; pywinauto's descendants() took 23 s); the chat is "opened" only when the message box reads "Type a message to [group] <chat>". Reading the chat → screen_process. | 364 |
+| `whatsapp.py` | `whatsapp` — WhatsApp **desktop** app: list_chats (names, unread, last message), open_chat by index ("pehli chat" = 1, -1 = last) or name (search box), current. Reads Windows UI Automation (breadth-first, each node once: ~0.3 s; pywinauto's descendants() took 23 s); the chat is "opened" only when the message box reads "Type a message to [group] <chat>". Reading the chat → screen_process. **`send_text(name, text)`** (used by send_message): opens the chat strictly (`pick(strict=True)`: two equal matches like two "Rahul" → refused, full name asked), refuses an unsent draft, pastes, checks the text landed, Enter, checks the box emptied — any failed step = not sent. | 470 |
 
 ### `core/`: shared engine pieces
 | File | Purpose |
 |---|---|
 | `gemini.py` | **The only place one-shot model calls should go.** Model ladders, timeouts, cooldowns, Live-as-text trick, provider fallback, JSON parsing. |
-| `skill_engine.py`, `skill_smoke.py` | SAM writes, checks (lint + sandboxed test run + `_self_test`), live-loads, repairs and pushes its own skills in `sam_skills/`. |
+| `skill_engine.py`, `skill_smoke.py` | SAM writes, checks (lint + sandboxed test run + `_self_test`), live-loads, repairs and pushes its own skills in `sam_skills/`. The test run happens in a temp folder with `SAM_SKILL_SMOKE=1`, so a skill's test cannot change the owner's files. |
 | `self_update.py`, `boot_guard.py` | SAM changes its own core code (branch, tests, self-fix rounds, auto-fix on crash) and reverts a change that stops it starting. |
 | `action_loader.py` | Discovers `actions/*.py` `TOOL` dicts → `ActionRegistry` (validate, dispatch by signature, `strip_meta`). |
 | `plugin_loader.py` | Discovers `plugins/*.py` `PLUGIN` dicts → `PluginRegistry` (enable/disable, crash isolation, settings schemas). |
@@ -289,8 +290,9 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `wake_word.py` | Front for the wake word: settings, `wake_phrase()` ("Hey Sam, wake up"), threshold; the detector itself is `wake_sam.py` (Vosk). |
 | `wake_sam.py` | "Hey Sam, wake up" detector: Vosk grammar pass + second free-transcript check on the last 3 s. |
 | `noise_gate.py` | Sends the room 20 dB quieter between the user's words (not cut — the first version cut it and opened only at 2.6x, which blocked a quiet voice on a laptop mic): learns the noise floor (20th percentile of the last ~5 s, also while asleep), opens at 1.9x floor, 0.45 s hangover, 2 blocks pre-roll; voice stats for the turn watch; voice lock. Without it a noisy room kept Gemini waiting for the end of the turn (SAM stuck in LISTENING) and noise was "heard" as words. `noise_gate: false` turns it off. |
-| `voice_id.py` | Learns the owner's voice: Vosk speaker model (`models/vosk-model-spk-0.4`, 13 MB) → 128-d voice print; profile = up to 40 samples in `memory/voice_profile.json`; threshold = own spread − 0.14 (0.40–0.68) + what self-heal adjusted. Enrol: 45 s of reading aloud (SAM muted). Keeps learning from phrases that match clearly. Measured on two synthetic female voices: same 0.59–0.76, other 0.34–0.64 — a filter, not a lock. |
+| `voice_id.py` | Learns the owner's voice: Vosk speaker model (`models/vosk-model-spk-0.4`, 13 MB) → 128-d voice print; profile = up to 40 samples in `memory/voice_profile.json`; threshold = own spread − 0.14 (0.40–0.68) + what self-heal adjusted. Enrol: 45 s of reading aloud (SAM muted). Keeps learning from phrases that match clearly. Measured on two synthetic female voices: same 0.59–0.76, other 0.34–0.64 — a filter, not a lock. The profile remembers the mic it was learnt on (`device`); `wake_verdict` (used by the wake word) blocks only with ≥10 samples (`STRONG_SAMPLES`), the same mic, and a score more than 0.08 below the threshold — the owner's own "hey sam wake up" on realme Buds scored 0.39 against a 4-sample laptop profile and was refused before this. |
 | `lessons.py` | SAM's memory of its own problems: `knowledge/lessons.json` (in git) + `memory/lessons.json` (learnt here). `search`, `add`, `seen`, `by_signal`, `for_prompt` (shown to the coding agents before they change code). |
+| `rulebook.py` | The owner's standing rules ("yeh rule bana do: …"): `rulebook/sam_rules.json` (git-ignored), `add` / `remove` (number or words) / `load` / `for_prompt` → `[OWNER'S RULES]` at the end of every session's instructions (online and local), so SAM follows them after restarts too. Max 50 rules, 300 characters each. Rules shape behaviour; they cannot switch off a confirmation. Voice control: SAM's skill `manage_rulebook` (add / list / remove). Under `SAM_SKILL_SMOKE` writes go to a temp file — the first, SAM-written rulebook skill saved rules nothing read, and its own test wrote "Always call the user 'Commander'" into the real file. |
 | `interrupt_doctor.py` | Why SAM was cut off, and the fix for that cause. `classify(err)`: busy (1011 high demand) / network (1006, WinError 1236, no close frame) / other. `on_drop`: busy twice in 10 min → `gemini.rest_live_model` 10 min and the next model; network → reconnect after 1 s; 3 network drops in 10 min → `[CONNECTION]` tells the user (once); an answer cut mid-way → `[RESUME]` after reconnecting (≤60 s old, no tool run twice). `on_barge(real, device)`: false → ratio ×1.3 for THAT output device (max 6), real → ×0.93; 3 false in 10 min → barge-in off for the session. `other_voice`: with a voice profile, a barge-in voice clearly below the owner's threshold (−0.08) is ignored. Stored in `memory/adaptations.json` (`barge_ratio_by_device`). |
 | `self_heal.py` | Detects a known problem's signal and applies its remedy; changes saved in `memory/adaptations.json` and re-applied at start: gate open ≥12 s with nothing understood → noise filter +0.3 (max 3.2); SAM could not hear and the filter held back ≥40% of the voice → filter −0.25 (min 1.4); clicking the noise meter puts it back to normal (1.9); a word heard instead of "sam" twice, each followed by a hand wake within 20 s → that word wakes SAM; voice rejected then hand wake → threshold −0.03 + phrase learnt; woke by itself and slept within 10 s unused → "wake up" confidence +0.03 (max 3×). |
 | `instance.py` | One SAM at a time + desktop ON/OFF control on 127.0.0.1:47631 (`ping` / `show` / `quit`). |
@@ -334,7 +336,7 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `dashboard/` | Phone remote control: `server.py` (FastAPI) plus `static/app.html` and `login.html`. |
 | `agents/` | Background agent profiles: `general.md`, `researcher.md`. |
 | `plugins/` | Hand-written drop-in plugins (`_template.py`). |
-| `sam_skills/` | Skills SAM wrote itself (`core/skill_engine.py`): `randomizer.py` (dice / coin), `sleep_mode.py` (locks Windows), `startup_sachin_tasks.py` (greeting + real pending reminders/tasks, run by the Opening briefing). Live without restart; on GitHub only after "push". |
+| `sam_skills/` | Skills SAM wrote itself (`core/skill_engine.py`): `randomizer.py` (dice / coin), `sleep_mode.py` (locks Windows), `startup_sachin_tasks.py` (greeting + real pending reminders/tasks; not run at start while `startup_greeting_only` is on), `multitask_controller.py` (hands several tasks back to be done one by one — it used to claim "executing in background" and do nothing), `multitask_describing.py`, `manage_rulebook.py` (local only, not on GitHub). Live without restart; on GitHub only after "push". |
 | `prompts/` | `prompt.txt` (system prompt template with `{assistant_name}`, `{platform}`, `{capabilities}`, `{limits}`), `prompt_local.txt` (offline), `skill-creation.primary.md` (primary skill, first in the prompt). |
 | `docs/` | This file, `AUDIT_REPORT.md`, `FIX_REPORT.md`, `ROADMAP.md`. |
 | `config/` | `__init__.py` (OS helpers), `sam.ico`, `api_keys.json` (your settings and key). |
@@ -528,7 +530,7 @@ Constants are in `main.py` lines 145-230 (`SEND_SAMPLE_RATE`, `RECEIVE_SAMPLE_RA
 | **web_search** | `query`, `mode` search/news/research/price/compare, `items`, `aspect` | Gemini grounded search (REST `SEARCH` ladder) plus DuckDuckGo (`ddgs`) in parallel, with a quota cooldown. |
 | **weather_report** | `city` | Opens a Google weather search in the browser (does not fetch data). |
 | **whatsapp** | `action` list_chats / open_chat / current, `name`, `index` | WhatsApp desktop app through UI Automation; open_chat is verified from the message box. Prompt: never browser_control for WhatsApp. |
-| **send_message** | `receiver`, `message_text`, `platform` | Background; WhatsApp tries `plugins/_whatsapp_core` (missing), otherwise blind keystrokes. Telegram, Signal, Discord: blind keystrokes. Instagram, Messenger: browser plus keystrokes. Result is `unverified`. |
+| **send_message** | `receiver`, `message_text`, `platform` | Background. WhatsApp: policy category `send_whatsapp` (off on this PC — no confirmation) and only through `whatsapp.send_text` (verified, no blind fallback). Telegram, Signal, Discord: blind keystrokes. Instagram, Messenger: browser plus keystrokes. Result is `unverified`. |
 | **reminder** | `date` YYYY-MM-DD, `time` HH:MM, `message` | Creates an OS scheduled notification (Windows Task Scheduler, macOS LaunchAgent, Linux systemd) **and** a spoken "say" routine. |
 | **routines** | `action` add/list/update/remove/run/quiet…, `kind` say/prompt/task, timing fields | See §14. |
 | **background_tasks** | `action` start/status/list/steer/finish/cancel, `task`, `agent`, `minutes`, `at`, `deliver`, `file_path`, `task_id`, `note` | See §15. |
@@ -645,7 +647,7 @@ A routine has a **trigger** and a **kind**:
 **Your current routines** (seeded on first run):
 | Name | Trigger | Notes |
 |---|---|---|
-| Opening briefing | startup | Greeting with the time, plus last-session line, plus news (`top world news today`) shown in the panel; `extra` lets you add tasks. **On this PC:** `news: false`, `extra` = call `startup_sachin_tasks` (greeting + pending tasks, no news). This lives in `memory/routines.json` (not in git), so a new laptop starts with the default briefing. |
+| Opening briefing | startup | **While `startup_greeting_only` is on (default), only the one-line greeting.** Otherwise: greeting with the time, plus last-session line, plus news (`top world news today`) shown in the panel; `extra` lets you add tasks. **On this PC:** `news: false`, `extra` = call `startup_sachin_tasks` (greeting + pending tasks, no news). This lives in `memory/routines.json` (not in git), so a new laptop starts with the default briefing. |
 | Check-in | idle 15 min, cooldown 20 | Three "focuses" (projects, wellbeing, interesting fact); quiet=true. |
 | News watch | every 30 min, 00:00–23:59 | Checks `manage_monitor` topics; quiet=true. |
 
@@ -746,7 +748,9 @@ Other uses: **sidecar** (one-shot calls go to another model when Gemini's text q
 
 ## 20. Wake word, push-to-talk, echo guard, lip-sync
 
-- **Wake word** (`core/wake_word.py` → `core/wake_sam.py`): SAM listens for **"Hey Sam, wake up"** (also "Hi / Okay Sam, wake up", "Sam, wake up") with Vosk (model `models/vosk-model-small-en-in-0.4`), on its own thread. "Hey Sam" alone, or anything else, does **not** wake it. The grammar holds the phrase with look-alike names too ("hey man wake up", "hey ram wake up"…): Vosk must choose, and only Sam or a Sam-sounding word wakes it (`SAM_ALIASES` after "hey"; `EXACT_SAM` = sam / psalm / them without it — "them" is "hey sam" said quickly, seen on the owner's voice). "wake up" must be confident (`wake_threshold`); the name's own confidence is not used. "Hey Sam … (pause) … wake up" counts within 4 s. A free-transcript second check was tried first and dropped: on a quiet laptop mic it heard "" for a real phrase. The last 5 utterances containing "wake" are kept in `memory/wake_debug/` (wav + json, git-ignored) to diagnose a miss. Synthetic test: 30/30 at three noise levels. While asleep **nothing is streamed** to Gemini and any tool call left over is refused. Also wakes by the **power button in the header** (next to ⚙ — click again to sleep), WAKE NOW, push-to-talk, or a remote command.
+- **Wake word** (`core/wake_word.py` → `core/wake_sam.py`): SAM listens for **"Hey Sam, wake up"** (also "Hi / Okay Sam, wake up", "Sam, wake up") with Vosk (model `models/vosk-model-small-en-in-0.4`), on its own thread. "Hey Sam" alone, or anything else, does **not** wake it. The grammar holds the phrase with look-alike names too ("hey man wake up", "hey ram wake up"…): Vosk must choose, and only Sam or a Sam-sounding word wakes it (`SAM_ALIASES` after "hey"; `EXACT_SAM` = sam / psalm / them without it — "them" is "hey sam" said quickly, seen on the owner's voice). "wake up" must be confident (`wake_threshold`); the name's own confidence is not used. "Hey Sam … (pause) … wake up" counts within 4 s. A free-transcript second check was tried first and dropped: on a quiet laptop mic it heard "" for a real phrase. The last 5 utterances containing "wake" are kept in `memory/wake_debug/` (wav + json, git-ignored) to diagnose a miss. Synthetic test: 30/30 at three noise levels. While asleep **nothing is streamed** to Gemini and any tool call left over is refused. Also wakes by the **power button in the header** (next to ⚙ — click again to sleep), WAKE NOW, push-to-talk, or a remote command. The voice check (`voice_check_wake`) uses `voice_id.wake_verdict`, so a weak or other-mic profile never refuses the owner.
+- **Drawers** (⚙ setup, sliders controls): close on a click anywhere else in the window (app-wide event filter; a dropdown list is its own window and does not count) and on Escape (Escape interrupts SAM only when no drawer is open). Opening the controls drawer repaints every switch from the saved settings, and `SamUI.refresh_controls()` does it live — gestures or morning brief changed by voice used to keep showing the old state.
+- **Confirm by voice:** a reply that is only "Sí" counts as yes (a short "haan" transcribed in Spanish, seen 2026-12-26); "si" inside a sentence does not.
 - **Sleep:** "Sam, go to sleep mode", "sleep mode", "Sam so jao" (also in Devanagari) — matched by `_SLEEP_RE` in `main.py` on the user's own transcript, so it works every time without the model. Auto-sleep is **off** by default (`wake_auto_sleep_minutes`, 0 = never). While asleep Gemini closes the idle session every few minutes ("client inactivity"); SAM reconnects quietly (`_is_idle_close`).
 - **Voice check:** once a voice profile exists, the wake phrase must also be in the owner's voice (`voice_check_wake`, default on); "not your voice (match x)" in the log otherwise. **Voice lock** (`voice_lock`, default off): while awake the noise gate holds each phrase 1 s, checks the voice on a worker thread, then sends it or drops it. During enrolment nothing is sent to the model.
 - **Learning from problems:** every wake event (ignored + the word heard, voice rejected, woke) goes to `core/self_heal`; so do hand wakes and sleeps. See the `self_heal.py` row in §4.
