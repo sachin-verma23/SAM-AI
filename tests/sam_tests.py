@@ -755,6 +755,181 @@ def test_camera_view() -> None:
     check(w._open_cam(CV2(), 0, 0) is None and Win._Sig.msgs, "a camera that never opens is reported, not silent")
 
 
+# ── fixes from the project scan (FIX_REPORT.md) ──────────────────────────────
+
+def test_scan_fixes() -> None:
+    section("Project scan fixes")
+    import threading
+    import time as _t
+    from core import gestures
+
+    # 1. a gesture run that is slow to stop never comes back to life, and never
+    #    touches the state of the run that replaced it
+    ctl = gestures.GestureController()
+    release = threading.Event()
+    seen = []
+
+    def slow_loop(stop=None):
+        stop = stop or ctl._stop
+        seen.append(stop)
+        while not stop.is_set():
+            _t.sleep(0.01)
+        release.wait(5)                                  # "the camera takes long to close"
+        if ctl._current():
+            ctl.status, ctl._running = "off", False
+
+    real_missing, real_loop = gestures.missing, ctl._loop
+    gestures.missing = lambda: ""
+    ctl._loop = slow_loop
+    try:
+        ctl.start(); _t.sleep(0.05)
+        first = ctl._thread
+        ctl.stop()                                       # join gives up after 1 s
+        threading.Timer(0.3, release.set).start()
+        ctl.start(); _t.sleep(0.05)
+        check(len(seen) == 2 and seen[0] is not seen[1] and seen[0].is_set()
+              and not seen[1].is_set(), "each gesture run has its own stop signal")
+        first.join(5)
+        stale = threading.Thread(target=lambda: ctl._set_status("no camera"))  # not the current run
+        stale.start(); stale.join()
+        check(not first.is_alive() and ctl.running() and ctl.status == "starting",
+              "an old run that stops late leaves the new run's status alone")
+        ctl.stop()
+        ctl._thread.join(5)
+    finally:
+        gestures.missing = real_missing
+        ctl._loop = real_loop
+
+    # 2. randomizer understands the numbers Gemini actually sends
+    from plugins import randomizer
+    out = [randomizer.run({"type": "dice", "sides": v}) for v in (20.0, "12", 20)]
+    check(all("6-sided" not in o for o in out), "randomizer: sides 20.0 / '12' / 20 are used")
+    check(isinstance(randomizer.run(None), str) and isinstance(randomizer.run({"type": None}), str)
+          and "Rolled" in randomizer.run({"type": "die"}), "randomizer never raises; 'die' rolls")
+
+    # 3. the startup skill shows real pending items, not made-up ones
+    from plugins import startup_sachin_tasks as st
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        (base / "memory" / "tasks").mkdir(parents=True)
+        future = _t.time() + 3600
+        (base / "memory" / "routines.json").write_text(json.dumps({"routines": [
+            {"name": "x", "kind": "say", "text": "Call the bank", "source": "reminder", "enabled": True,
+             "trigger": {"type": "time", "rule": {"type": "once", "at_ts": future}}, "next_ts": future},
+            {"name": "old", "kind": "say", "text": "Gone", "source": "reminder", "enabled": True,
+             "next_ts": _t.time() - 60},
+            {"name": "Opening briefing", "kind": "builtin", "enabled": True}]}), encoding="utf-8")
+        (base / "memory" / "tasks" / "t1.json").write_text(json.dumps(
+            {"title": "Research laptops", "status": "running", "created": 1}), encoding="utf-8")
+        (base / "memory" / "tasks" / "t2.json").write_text(json.dumps(
+            {"title": "Done one", "status": "done", "created": 2}), encoding="utf-8")
+
+        class P:
+            shown = None
+            def show_content(self, title, text): P.shown = (title, text)
+            def write_log(self, m): pass
+
+        real = st._BASE
+        st._BASE = base
+        try:
+            said = st.run({}, player=P())
+        finally:
+            st._BASE = real
+        body = (P.shown or ("", ""))[1]
+        check("Call the bank" in body and "Research laptops" in body and "Gone" not in body
+              and "Done one" not in body and "Review project proposal" not in body,
+              "startup skill lists real upcoming reminders and unfinished tasks only")
+        check("1 upcoming reminder" in said and "1 background task" in said, "startup skill says the counts")
+
+    # 4. the Linux firewall helper no longer reads an undefined `port`
+    import subprocess
+    from dashboard import server
+
+    class R:
+        returncode, stdout = 0, "Status: active"
+
+    calls = []
+    real_run, real_platform = subprocess.run, sys.platform
+    subprocess.run = lambda cmd, **k: (calls.append(cmd), R())[1]
+    sys.platform = "linux"
+    try:
+        server._ensure_network_access(8765, 8766)
+        ok = True
+    except NameError:
+        ok = False
+    finally:
+        subprocess.run, sys.platform = real_run, real_platform
+    check(ok and any("8765/tcp" in c for c in calls) and any("8766/tcp" in c for c in calls),
+          "dashboard opens each port on a Linux firewall without crashing")
+
+    # 5. (audit M3) user_data never invents the user's own details
+    from actions import computer_control as cc
+    real_profile = cc._user_profile
+    cc._user_profile = lambda: {"name": "Sachin Verma"}
+    try:
+        got_name = cc.computer_control({"action": "user_data", "field": "name"})
+        got_mail = cc.computer_control({"action": "user_data", "field": "email"})
+    finally:
+        cc._user_profile = real_profile
+    check(got_name == "Sachin Verma" and "status=ask" in got_mail and "@" not in got_mail,
+          "user_data: a saved field is returned, a missing one is asked for, never made up")
+
+    # 6. (audit M5) VS Code is not reported as opened when no launcher exists
+    from actions import dev_agent
+    import shutil as _sh
+    real_which, real_exists = _sh.which, Path.exists
+    _sh.which = lambda name: None
+    Path.exists = lambda self: False if "Code" in str(self) else real_exists(self)
+    try:
+        opened = dev_agent._open_vscode(Path(tempfile.gettempdir()))
+    finally:
+        _sh.which, Path.exists = real_which, real_exists
+    check(opened is False, "dev_agent: no VS Code launcher -> not reported as opened")
+
+    # 7. (audit M9) passwords copied to the clipboard are not shown on screen
+    from gui.window import MainWindow
+    secret = MainWindow._clip_looks_secret
+    check(secret("Xk9#mQ2!vLp7") and secret("sk-AbC123xyz_Q9")
+          and not secret("This is a normal sentence to translate")
+          and not secret("https://example.com/Page?id=42"),
+          "clipboard panel skips password-like text, keeps normal text and links")
+
+    # 8. (audit M6) weather_report gives real numbers, falls back honestly
+    from actions import weather_report as wr
+
+    class Resp:
+        def __init__(self, data): self.data = data
+        def json(self): return self.data
+
+    def fake_get(url, params=None, timeout=None):
+        if "geocoding" in url:
+            return Resp({"results": [{"name": "Pune", "country": "India", "latitude": 18.5, "longitude": 73.8}]})
+        return Resp({"current": {"temperature_2m": 24.0, "relative_humidity_2m": 50,
+                                 "weather_code": 1, "wind_speed_10m": 5},
+                     "daily": {"time": ["d0", "d1", "d2"], "weather_code": [1, 61, 3],
+                               "temperature_2m_min": [15, 16, 17], "temperature_2m_max": [28, 27, 26],
+                               "precipitation_probability_max": [0, 80, 10]}})
+
+    real_get, real_open = wr.requests.get, wr.webbrowser.open
+    opened_urls = []
+    wr.webbrowser.open = lambda url: (opened_urls.append(url), True)[1]
+    try:
+        wr.requests.get = fake_get
+        today = wr.weather_action({"city": "Pune"})
+        tomorrow = wr.weather_action({"city": "Pune", "time": "kal"})
+        def boom(*a, **k): raise OSError("offline")
+        wr.requests.get = boom
+        offline = wr.weather_action({"city": "Pune"})
+    finally:
+        wr.requests.get, wr.webbrowser.open = real_get, real_open
+    check("mainly clear" in today and "15 to 28" in today and "24.0" in today and not opened_urls[:0],
+          "weather: today's forecast and the current temperature are spoken")
+    check("tomorrow" in tomorrow and "light rain" in tomorrow and "80%" in tomorrow,
+          "weather: 'kal' gives tomorrow's forecast")
+    check("couldn't fetch live weather" in offline and len(opened_urls) == 1,
+          "weather: when offline it opens a search and says it is only a search")
+
+
 TESTS = [
     test_memory_is_safe,
     test_routine_defaults_are_quiet,
@@ -773,6 +948,7 @@ TESTS = [
     test_restart_and_voice_confirm,
     test_create_skill,
     test_camera_view,
+    test_scan_fixes,
 ]
 
 

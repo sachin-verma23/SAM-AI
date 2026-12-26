@@ -662,8 +662,13 @@ def computer_control(
             profile = _user_profile()
             value   = profile.get(field, "")
             if not value:
-                value = _random_data(field)
-                print(f"[ComputerControl] ⚠️ No '{field}' in memory, using random: {value}")
+                # Never invent the user's own details: a random name or email
+                # returned here was typed into real forms as if it were theirs.
+                # random_data is still there when made-up data is what is wanted.
+                return outcome.ask("computer_control",
+                                   f"I don't have your {field} saved. Ask the user for it "
+                                   f"(it can be saved with save_memory), or use random_data "
+                                   f"only if they want made-up data.")
             return value
 
         return f"Unknown action: '{action}'"

@@ -2355,11 +2355,11 @@ class SamLive:
                                 _history_append("user", full_in)
                                 self._note_user_words(full_in)
                                 if self._dashboard:
-                                    asyncio.create_task(self._dashboard.broadcast({
+                                    self._keep_task(asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
                                         "text": full_in,
                                         "ts": datetime.now().isoformat(),
-                                    }))
+                                    })))
                             in_buf = []
 
                             full_out = " ".join(out_buf).strip()
@@ -2375,11 +2375,11 @@ class SamLive:
                                 self._session_log.append(f"{self._asst_name}: {full_out}")
                                 _history_append("assistant", full_out)
                                 if self._dashboard:
-                                    asyncio.create_task(self._dashboard.broadcast({
+                                    self._keep_task(asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "sam",
                                         "text": full_out,
                                         "ts": datetime.now().isoformat(),
-                                    }))
+                                    })))
                             out_buf = []
 
                             if self._vision_close_pending:

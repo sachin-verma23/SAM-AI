@@ -140,7 +140,7 @@ class GestureController:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._paused = threading.Event()
-        self._status = "off"
+        self.status = "off"
         self._running = False
         self.last_gesture = ""
         self.log: Callable[[str], None] = print
@@ -151,14 +151,6 @@ class GestureController:
         self.frame_sink: Optional[Callable[[bytes], None]] = None
         self.latest_jpeg: bytes = b""
         self.latest_at = 0.0
-
-    @property
-    def status(self) -> str:
-        return self._status
-
-    @status.setter
-    def status(self, val: str) -> None:
-        self._status = val
 
     # public ---------------------------------------------------------------
     def running(self) -> bool:
@@ -171,20 +163,35 @@ class GestureController:
         if problem:
             self.status = "unavailable"
             return problem
-        self._stop.clear()
+        old = self._thread
+        if old is not None and old.is_alive() and old is not threading.current_thread():
+            old.join(timeout=3.0)                    # let the last run free the camera
+        # Every run gets its OWN stop event. Clearing a shared one here would
+        # revive a previous run that has not finished stopping, and two loops
+        # would then hold the camera and fire every gesture twice.
+        self._stop = threading.Event()
         self._paused.clear()
         self._running = True
         self.status = "starting"
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="gestures")
+        self._thread = threading.Thread(target=self._loop, args=(self._stop,),
+                                        daemon=True, name="gestures")
         self._thread.start()
         return "started"
 
     def stop(self) -> None:
         self._stop.set()
-        self._status = 'off'
+        self.status = "off"
         self._running = False
         if self._thread and self._thread.is_alive() and threading.current_thread() != self._thread:
             self._thread.join(timeout=1.0)
+
+    def _current(self) -> bool:
+        """True on the thread of the latest run; a run being stopped is not."""
+        return self._thread is threading.current_thread()
+
+    def _set_status(self, value: str) -> None:
+        if self._current() and self._running:
+            self.status = value
 
     def pause(self) -> None:
         """Release the camera (SAM is about to use it)."""
@@ -208,7 +215,8 @@ class GestureController:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, VIEW_H)
         return cap
 
-    def _loop(self) -> None:
+    def _loop(self, stop: Optional[threading.Event] = None) -> None:
+        stop = stop or self._stop
         import cv2
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
@@ -219,7 +227,9 @@ class GestureController:
                     base_options=BaseOptions(model_asset_path=str(MODEL_PATH)),
                     running_mode=vision.RunningMode.VIDEO, num_hands=1))
         except Exception as e:
-            self.status = "error"
+            if self._current():
+                self.status = "error"
+                self._running = False
             self.log(f"SYS: Gestures could not start — {e}")
             return
 
@@ -228,23 +238,23 @@ class GestureController:
         t0 = time.monotonic()
         n_frames = 0
         try:
-            while not self._stop.is_set():
+            while not stop.is_set():
                 if self._paused.is_set():
                     if cap is not None:
                         cap.release()
                         cap = None
-                    self.status = "paused"
+                    self._set_status("paused")
                     time.sleep(0.3)
                     continue
                 if cap is None:
                     cap = self._open_camera()
                     if cap is None:
-                        self.status = "no camera"
+                        self._set_status("no camera")
                         self.log("SYS: Gestures: no camera could be opened — retrying in 10 s.")
-                        if self._stop.wait(10):
+                        if stop.wait(10):
                             break
                         continue
-                    self.status = "watching"
+                    self._set_status("watching")
                     self.log("SYS: Gesture control is watching the camera.")
                 started = time.monotonic()
                 ok, frame = cap.read()
@@ -267,7 +277,7 @@ class GestureController:
                 # picture, but the model still sees about 8 frames a second.
                 if self.frame_sink and n_frames % 2:
                     spare = 1.0 / VIEW_FPS - (time.monotonic() - started)
-                    if spare > 0 and self._stop.wait(spare):
+                    if spare > 0 and stop.wait(spare):
                         break
                     continue
                 small = cv2.resize(frame, (FRAME_W, FRAME_H))
@@ -286,10 +296,11 @@ class GestureController:
                     self._fire(fire, logic.actions.get(fire, ""))
                 fps = VIEW_FPS if self.frame_sink else TARGET_FPS
                 spare = 1.0 / fps - (time.monotonic() - started)
-                if spare > 0 and self._stop.wait(spare):
+                if spare > 0 and stop.wait(spare):
                     break
         except Exception as e:
-            self.status = "error"
+            if self._current():
+                self.status = "error"
             self.log(f"SYS: Gesture control stopped — {e}")
         finally:
             if cap is not None:
@@ -298,9 +309,10 @@ class GestureController:
                 recognizer.close()
             except Exception:
                 pass
-            self._running = False
-            if self.status not in ("error",):
-                self.status = "off"
+            if self._current():                     # a stopped run leaves the new one alone
+                if self.status != "error":
+                    self.status = "off"
+                self._running = False
 
     def _fire(self, gesture: str, action: str) -> None:
         self.last_gesture = gesture

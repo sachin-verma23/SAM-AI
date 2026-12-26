@@ -251,16 +251,21 @@ Fixed `time.sleep()` gaps followed by `pyautogui` keys. On a slow machine or wit
 | H4 | Python 3.14 | ✅ Checked | All needed packages have 3.14 wheels; app, tests, Vosk, MediaPipe, Whisper, Piper all run |
 | M1 | "1007" = bad key | ✅ Fixed | Uses `gemini.is_key_error` |
 | M2 | Network errors by text | ✅ Fixed | Also matched by exception type |
-| M3 | `user_data` fake data | ⏳ Open | |
+| M3 | `user_data` fake data | ✅ Fixed (2026-12-26) | A missing field is asked for (`status=ask`); `random_data` stays for made-up data |
 | M4 | dev_agent installs into SAM's venv | ⚠️ Mitigated | Every install now needs CONFIRM |
-| M5 | `_open_vscode` false success | ⏳ Open | |
-| M6 | Weather only opens a browser | ⏳ Open | |
+| M5 | `_open_vscode` false success | ✅ Fixed (2026-12-26) | Runs only a launcher that exists, no shell; exit code and output decide and are logged |
+| M6 | Weather only opens a browser | ✅ Fixed (2026-12-26) | Open-Meteo (no key): current + 3-day forecast, spoken and on screen; browser search only as a stated fallback |
 | M7 | Serial tool calls | ⏳ Open (by design of the Live loop) | |
 | M8 | Noisy routines | ✅ Fixed | 30-min check-in, 2-hourly news 08–22, quiet hours 23–07 |
-| M9 | Clipboard panel shows copied text | ⏳ Open | |
+| M9 | Clipboard panel shows copied text | ✅ Fixed (2026-12-26) | Skips text marked private by password managers and password-like single words |
 | L1 | Hard-coded "Sir" | ✅ Fixed | 56 strings neutralised |
 | L2 | Dead legacy modules | ✅ Removed | |
 | L3 | Unused crypto-js | ✅ Removed | |
 | L5 | `"JARVI    S"` typo | ✅ Fixed | Now `"SAM"` |
-| L9 | README errors | ✅ Fixed | New README; original kept in `docs/` |
+| L9 | README errors | ✅ Fixed | New README (the original MARK LVII README was later removed) |
 | L12 | Wrong pywin32 path in setup | ✅ Fixed | `sysconfig` scripts path, checked in a fresh interpreter |
+| L7 | Dashboard broadcast tasks without a reference | ✅ Fixed (2026-12-26) | Wrapped in `_keep_task` |
+| L4 | `SamUI("face.png")` unused argument | ⏳ Left | Harmless; changing it touches the window's constructor for nothing |
+| L6 | `Popen` patch drops `startupinfo` | ⏳ Left (deliberate) | Done on purpose against stale shared STARTUPINFO; every window is still hidden by `CREATE_NO_WINDOW` |
+
+The project scan of 2026-12-26 found and fixed more problems; see [FIX_REPORT.md](FIX_REPORT.md).

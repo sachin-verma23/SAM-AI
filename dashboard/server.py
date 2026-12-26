@@ -515,6 +515,14 @@ def _ensure_network_access(*ports: int) -> None:
                 pass
         return False
 
+    # One rule per port (HTTP and HTTPS). This used to read an undefined
+    # `port` and stopped with a NameError on every Linux firewall.
+    for port in ports:
+        _open_linux_port(port, _privileged)
+
+
+def _open_linux_port(port: int, _privileged) -> None:
+    import subprocess
     try:  # ufw
         r = subprocess.run(["ufw", "status"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
         if "active" in r.stdout.lower():

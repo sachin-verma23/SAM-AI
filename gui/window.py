@@ -2947,10 +2947,28 @@ class MainWindow(QMainWindow):
 
     # ── Clipboard intelligence ───────────────────────────────────────────────────
 
+    # Formats password managers put on the clipboard to say "do not show or keep
+    # this" (Windows clipboard history honours the same ones).
+    _CLIP_PRIVATE_FORMATS = ("ExcludeClipboardContentFromMonitorProcessing",
+                             "Clipboard Viewer Ignore", "x-kde-passwordManagerHint")
+
+    @staticmethod
+    def _clip_looks_secret(text: str) -> bool:
+        """One word mixing letters, digits and symbols: a password or a key."""
+        if any(c.isspace() for c in text) or len(text) > 128:
+            return False
+        kinds = sum((any(c.islower() for c in text), any(c.isupper() for c in text),
+                     any(c.isdigit() for c in text), any(not c.isalnum() for c in text)))
+        return kinds >= 3 and not text.lower().startswith(("http://", "https://", "www."))
+
     def _on_clipboard_changed(self):
         try:
+            mime = QApplication.clipboard().mimeData()
+            if mime is not None and any(f in fmt for fmt in mime.formats()
+                                        for f in self._CLIP_PRIVATE_FORMATS):
+                return                                   # marked private by a password manager
             text = QApplication.clipboard().text().strip()
-            if len(text) >= 10:
+            if len(text) >= 10 and not self._clip_looks_secret(text):
                 self._clipboard_sig.emit(text)
         except Exception:
             pass

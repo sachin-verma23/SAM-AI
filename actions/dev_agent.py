@@ -303,24 +303,33 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
         return f"Install error (non-fatal): {e}"
 
 def _open_vscode(project_dir: Path) -> bool:
-    vscode_candidates = [
-        "code",
+    # The old version ran `shell=True` with output sent to DEVNULL and returned
+    # True as soon as a shell started — "opened" even when VS Code is not
+    # installed. Now only a launcher that exists is run, and its exit code and
+    # output decide.
+    candidates = [
+        shutil.which("code"),
         rf"C:\Users\{Path.home().name}\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd",
         r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
     ]
-    for cmd in vscode_candidates:
+    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    for cmd in dict.fromkeys(c for c in candidates if c and Path(c).exists()):
         try:
-            subprocess.Popen(
-                [cmd, str(project_dir)],
-                shell=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            time.sleep(1.5)
-            print(f"[DevAgent] 💻 VSCode opened: {project_dir}")
-            return True
-        except Exception:
+            proc = subprocess.Popen([cmd, str(project_dir)], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, errors="replace", **flags)
+        except OSError as e:
+            print(f"[DevAgent] VS Code launcher {cmd} could not start: {e}")
             continue
+        try:
+            out, _ = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            print(f"[DevAgent] 💻 VS Code is opening: {project_dir}")   # still starting
+            return True
+        if proc.returncode == 0:
+            print(f"[DevAgent] 💻 VS Code opened: {project_dir}")
+            return True
+        print(f"[DevAgent] VS Code launcher {cmd} exited {proc.returncode}: {(out or '').strip()[-300:]}")
+    print("[DevAgent] VS Code was not opened — no working `code` launcher found.")
     return False
 
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:

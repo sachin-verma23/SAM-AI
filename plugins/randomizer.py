@@ -19,23 +19,30 @@ PLUGIN = {
     },
 }
 
-def run(parameters: dict, player=None, session_memory=None) -> str:
-    action_type = parameters.get("type", "").lower()
-    sides = parameters.get("sides", 6)
-
+def _sides(value) -> int:
+    """The model sends numbers as 20, 20.0 or "20"; anything unusable means 6."""
     try:
-        if action_type == "coin":
+        n = int(float(value))
+    except (TypeError, ValueError):
+        return 6
+    return n if n >= 2 else 6
+
+
+def run(parameters: dict, player=None, session_memory=None) -> str:
+    try:
+        params = parameters or {}
+        action_type = str(params.get("type") or "").strip().lower()
+        if action_type in ("coin", "toss", "flip", "sikka"):
             result = random.choice(["heads", "tails"])
             result_text = f"It's {result}."
-        elif action_type == "dice":
-            if not isinstance(sides, int) or sides < 1:
-                sides = 6
+        elif action_type in ("dice", "die", "roll", "") or "dice" in action_type:
+            sides = _sides(params.get("sides", 6))
             roll = random.randint(1, sides)
             result_text = f"Rolled a {sides}-sided die and got {roll}."
         else:
             result_text = "I can only flip a coin or roll a die."
-    except Exception as e:
-        result_text = f"Sorry, I encountered an error trying to do that."
+    except Exception:
+        result_text = "Sorry, I encountered an error trying to do that."
 
     if player:
         try:

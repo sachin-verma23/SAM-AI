@@ -113,7 +113,7 @@ Result (offline end-to-end test): warm-up ~65 s, then replies in **5–17 s**; "
 | `camera_persistent` | true | the webcam view stays open until "close camera" or ✕ (false = old behaviour: closes 2 s after the answer) |
 
 ### Camera view
-The webcam view (after "camera se dekho", `screen_process` angle=camera) stays on screen until you say "camera band karo" or press ✕ CLOSE (`camera_persistent`). Only one part of SAM opens the webcam: when gesture control is running, its thread captures 640×480 and feeds both the view (~15 fps) and the snapshot; otherwise the HUD opens it (~28 fps), retrying for ~3 s if the camera is busy and reopening after a second without frames. `SamLive.close_camera_view()` is the single close path (tool, ✕, auto-close). The footer chip `GESTURES · WATCHING` is the gesture controller, not the view.
+The webcam view (after "camera se dekho", `screen_process` angle=camera) stays on screen until you say "camera band karo" or press ✕ CLOSE (`camera_persistent`). Only one part of SAM opens the webcam: when gesture control is running, its thread captures 640×480 and feeds both the view (~15 fps) and the snapshot; otherwise the HUD opens it (~28 fps), retrying for ~3 s if the camera is busy and reopening after a second without frames. `SamLive.close_camera_view()` is the single close path (tool, ✕, auto-close). The footer chip `GESTURES · WATCHING` is the gesture controller, not the view. Each gesture run has its own stop signal, so switching gestures off and on quickly never leaves two runs holding the camera.
 
 ### Gestures (when switched on)
 ✋ open palm = play/pause · ✊ fist = mute/unmute · 👍 / 👎 = volume ±10 (repeats while held) · ✌️ = next track · ☝️ = previous track · 🤟 = wake SAM · swipe ← / → = back / forward. A pose must be held ~0.5 s and then rests 1.5 s.
@@ -122,7 +122,7 @@ The webcam view (after "camera se dekho", `screen_process` angle=camera) stays o
 Say what you want added or changed ("apne andar ek nayi setting banao jo …"). SAM puts **CONFIRM #1** on screen; after it, the coding agent edits SAM's folder on a new branch `sam-self/<time>`. Every changed file must compile and `python -m tests.sam_tests` must pass, otherwise everything is thrown away. If it passes, SAM tells you what changed and shows **CONFIRM #2**; pressing it applies the change and restarts SAM. CANCEL keeps it waiting ("apply kar do" later, or "discard"). "Pichla code change wapas lo" reverts the last applied change and restarts. Requirements: online (uses the Gemini coding model), and no uncommitted edits in the folder. The `self_update` policy category can never be switched off.
 
 ### New skills by voice (`create_skill`)
-"Apne andar ek nayi skill banao jo …" → `actions/create_skill.py` asks the Gemini SMART model to write one file `plugins/<name>.py` (`PLUGIN` + `run()`, no PyQt, must load in the plugin loader), then runs it through the same self-update flow (branch, compile, the safety scan, `tests.sam_tests`, restart). Skill work is pre-authorised by the **primary skill** `skills/skill-creation.primary.md` (loaded first in the system prompt by `main._load_primary_skill`): SAM says the plan (what / why / how) before it starts, builds it in one model call, tests that it is safe, and then either adds it and restarts or says why it was not added. There is no CONFIRM button on this path. Skills SAM has written so far: `randomizer`, `sleep_mode`. A broken skill is fixed the same way ("sleep_mode skill theek karo") or removed with "pichla code change wapas lo".
+"Apne andar ek nayi skill banao jo …" → `actions/create_skill.py` asks the Gemini SMART model to write one file `plugins/<name>.py` (`PLUGIN` + `run()`, no PyQt, must load in the plugin loader), then runs it through the same self-update flow (branch, compile, the safety scan, `tests.sam_tests`, restart). Skill work is pre-authorised by the **primary skill** `skills/skill-creation.primary.md` (loaded first in the system prompt by `main._load_primary_skill`): SAM says the plan (what / why / how) before it starts, builds it in one model call, tests that it is safe, and then either adds it and restarts or says why it was not added. There is no CONFIRM button on this path. Skills SAM has written so far: `randomizer`, `sleep_mode`, `startup_sachin_tasks`. Note: `sleep_mode` uses `ctypes`, which the newer safety scan would refuse — it predates the scan and stays. A broken skill is fixed the same way ("sleep_mode skill theek karo") or removed with "pichla code change wapas lo".
 
 ### Restart, shutdown, voice confirm
 - "SAM restart karo" → `restart_sam` (CONFIRM via policy `restart_sam`) → saves context, `finish()`, starts a new `main.py`, ends the old process.
@@ -135,6 +135,8 @@ Say what you want added or changed ("apne andar ek nayi setting banao jo …"). 
 | `010115e` | `confirm_action` tool (voice confirm) |
 | `c75ac83` | `plugins/randomizer.py` |
 | `2966f98` | Gesture status fix: `GestureController.stop()` sets status `off` at once, clears a `_running` flag and joins the thread (≤1 s); `running()` needs both the flag and a live thread; `gesture_control off` also pushes `set_status(camera="off")` so the footer chip turns off immediately. |
+| `96f0f8d` | (by hand, not SAM) Primary skill `skills/skill-creation.primary.md`; `create_skill` no longer asks CONFIRM, a safety scan (`_FORBIDDEN`) is the gate. |
+| `4ce971f` | `plugins/startup_sachin_tasks.py` — first version had three made-up tasks and was never called at startup; fixed in the project scan (see [FIX_REPORT.md](FIX_REPORT.md)): it now shows real upcoming reminders and unfinished background tasks, and the Opening briefing routine runs it with news off. |
 | `643fa03` | `plugins/sleep_mode.py`: "go to sleep mode" → `user32.LockWorkStation()`, then shows "Sleep Mode — System locked." in the content panel. No CONFIRM (locking is harmless). |
 
 ### Voice commands added
@@ -302,7 +304,7 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `providers/` | Optional local or third-party engine (see §17). Never imported unless configured. |
 | `dashboard/` | Phone remote control: `server.py` (FastAPI) plus `static/app.html` and `login.html`. |
 | `agents/` | Background agent profiles: `general.md`, `researcher.md`. |
-| `plugins/` | Drop-in skills: `_template.py`, plus skills SAM wrote itself — `randomizer.py` (rolls a dice, optional number of sides), `sleep_mode.py` (locks Windows on "go to sleep mode"). |
+| `plugins/` | Drop-in skills: `_template.py`, plus skills SAM wrote itself — `randomizer.py` (rolls a dice, optional number of sides), `sleep_mode.py` (locks Windows on "go to sleep mode"), `startup_sachin_tasks.py` (greeting + real pending reminders/tasks, run by the Opening briefing). |
 | `config/` | `__init__.py` (OS helpers), `sam.ico`, `api_keys.json` (your settings and key). |
 
 ---
@@ -596,7 +598,7 @@ A routine has a **trigger** and a **kind**:
 **Your current routines** (seeded on first run):
 | Name | Trigger | Notes |
 |---|---|---|
-| Opening briefing | startup | Greeting with the time, plus last-session line, plus news (`top world news today`) shown in the panel; `extra` lets you add tasks. |
+| Opening briefing | startup | Greeting with the time, plus last-session line, plus news (`top world news today`) shown in the panel; `extra` lets you add tasks. **On this PC:** `news: false`, `extra` = call `startup_sachin_tasks` (greeting + pending tasks, no news). This lives in `memory/routines.json` (not in git), so a new laptop starts with the default briefing. |
 | Check-in | idle 15 min, cooldown 20 | Three "focuses" (projects, wellbeing, interesting fact); quiet=true. |
 | News watch | every 30 min, 00:00–23:59 | Checks `manage_monitor` topics; quiet=true. |
 
@@ -770,7 +772,7 @@ PyQt6 ✓ · sounddevice ✓ · numpy ✓ · google-genai ✓ · httpx ✓ · re
 
 ## 26. What is missing from this copy
 
-The README describes ~22 plugins that **are not in the GitHub repo** (only `plugins/_template.py` exists): the WhatsApp core driver, calls and guard, Telegram remote, chat takeover, screen agent, Gmail, Calendar, Obsidian, document review, Excel writer, image generator, YouTube upload, printer, home assistant, shopping list, Pomodoro, water reminder, quiz, spaced repetition, calorie counter, push-up counter, and cloud_agent. Some UI and prompt hooks for them exist (`show_quiz`, `show_review`, `show_image`, `generate_image` mentions). Details are in AUDIT H1.
+The original MARK LVII README described ~22 plugins that **were never in the GitHub repo** (`plugins/` holds only `_template.py` and the skills SAM wrote itself): the WhatsApp core driver, calls and guard, Telegram remote, chat takeover, screen agent, Gmail, Calendar, Obsidian, document review, Excel writer, image generator, YouTube upload, printer, home assistant, shopping list, Pomodoro, water reminder, quiz, spaced repetition, calorie counter, push-up counter, and cloud_agent. Some UI and prompt hooks for them exist (`show_quiz`, `show_review`, `show_image`, `generate_image` mentions). Details are in AUDIT H1.
 
 ---
 
