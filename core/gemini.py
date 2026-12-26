@@ -365,6 +365,13 @@ def note_live_failure(model: str, err: str) -> bool:
     return False
 
 
+def rest_live_model(model: str, seconds: float) -> None:
+    """Set a Live model aside for a while (core/interrupt_doctor: the server
+    kept dropping it as busy), so live_model() picks the next one."""
+    _cool(model, seconds)
+    print(f"[Gemini] Live model {model} rests for {int(seconds)} s (server busy).")
+
+
 def _cooling(model: str) -> bool:
     with _cool_lock:
         until = _cooldown.get(model, 0.0)

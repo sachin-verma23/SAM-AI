@@ -59,7 +59,7 @@ SAM is SAM customised for **Sachin Verma**. Everything below is new or changed; 
 | `actions/gesture_control.py` | Voice tool: gestures on / off / status |
 | `core/self_update.py` + `actions/self_update.py` | SAM changes its own code on request: CONFIRM → git branch `sam-self/<time>` → coding agent → compile + `tests.sam_tests` → CONFIRM → apply + restart; `rollback` reverts the last one |
 | `setup_sam.py` | One-command setup after `setup.py`: offline packages, Ollama + model, voices, Whisper, Hey Sam and gesture models, tuned offline/auto settings, SAM ON / SAM OFF desktop icons (`--shortcuts` for only those), final report |
-| `tests/sam_tests.py` | Self-test for every SAM change: `python -m tests.sam_tests` (266 checks) |
+| `tests/sam_tests.py` | Self-test for every SAM change: `python -m tests.sam_tests` (294 checks) |
 | `models/` (git-ignored) | `vosk-model-small-en-in-0.4/` (36 MB) and `gesture_recognizer.task` (8 MB) |
 
 ### Changed behaviour
@@ -171,7 +171,7 @@ Say what you want added or changed ("apne code mein … badlo"). **No CONFIRM** 
 - **Window:** PyQt6 "command-center" HUD with a 3-D reactor core or a holographic face that lip-syncs.
 - **Platforms:** Windows, macOS and Linux (X11 works fully; Wayland blocks input and capture).
 - **Licence:** CC BY-NC 4.0, so personal or non-commercial use only.
-- **Size:** about 59,200 lines of Python across 125 files. Biggest files: `main.py` (4,011), `gui/window.py` (3,139), `core/cloud.py` (2,933), `core/screenview.py` (2,225).
+- **Size:** about 60,100 lines of Python across 127 files. Biggest files: `main.py` (4,180), `gui/window.py` (3,139), `core/cloud.py` (2,933), `core/screenview.py` (2,225).
 
 ---
 
@@ -186,7 +186,7 @@ cd "c:\Users\Lenovo\Desktop\Projects\SAM AI"
 - `setup.py` runs `pip install -r requirements.txt` (with OS markers) and `python -m playwright install chromium firefox`, then checks `core/face_model.obj`.
 - First launch: the setup overlay asks for a **Gemini API key** (from https://aistudio.google.com/apikey) and saves it to `config/api_keys.json`.
 - Stop it by saying "shut down" or "goodbye" (`shutdown_sam` tool), by closing the window, or with Ctrl+C in the terminal.
-- Self-test (no network or key needed): `.\.venv\Scripts\python.exe -m providers._tests` (105/105) and `.\.venv\Scripts\python.exe -m tests.sam_tests` (266/266).
+- Self-test (no network or key needed): `.\.venv\Scripts\python.exe -m providers._tests` (105/105) and `.\.venv\Scripts\python.exe -m tests.sam_tests` (294/294).
 
 ---
 
@@ -267,6 +267,7 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `background_monitor.py` | (helpers) topic watch for `manage_monitor` | 159 |
 | `voice_profile.py` | `voice_profile` — learn / status / lock_on / lock_off / wake_check_on / wake_check_off / reset the owner's voice | 109 |
 | `lessons.py` | `lessons` — search / add / adapted (what SAM fixed on its own) | 69 |
+| `whatsapp.py` | `whatsapp` — WhatsApp **desktop** app: list_chats (names, unread, last message), open_chat by index ("pehli chat" = 1, -1 = last) or name (search box), current. Reads Windows UI Automation (breadth-first, each node once: ~0.3 s; pywinauto's descendants() took 23 s); the chat is "opened" only when the message box reads "Type a message to [group] <chat>". Reading the chat → screen_process. | 364 |
 
 ### `core/`: shared engine pieces
 | File | Purpose |
@@ -290,6 +291,7 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `noise_gate.py` | Sends the room 20 dB quieter between the user's words (not cut — the first version cut it and opened only at 2.6x, which blocked a quiet voice on a laptop mic): learns the noise floor (20th percentile of the last ~5 s, also while asleep), opens at 1.9x floor, 0.45 s hangover, 2 blocks pre-roll; voice stats for the turn watch; voice lock. Without it a noisy room kept Gemini waiting for the end of the turn (SAM stuck in LISTENING) and noise was "heard" as words. `noise_gate: false` turns it off. |
 | `voice_id.py` | Learns the owner's voice: Vosk speaker model (`models/vosk-model-spk-0.4`, 13 MB) → 128-d voice print; profile = up to 40 samples in `memory/voice_profile.json`; threshold = own spread − 0.14 (0.40–0.68) + what self-heal adjusted. Enrol: 45 s of reading aloud (SAM muted). Keeps learning from phrases that match clearly. Measured on two synthetic female voices: same 0.59–0.76, other 0.34–0.64 — a filter, not a lock. |
 | `lessons.py` | SAM's memory of its own problems: `knowledge/lessons.json` (in git) + `memory/lessons.json` (learnt here). `search`, `add`, `seen`, `by_signal`, `for_prompt` (shown to the coding agents before they change code). |
+| `interrupt_doctor.py` | Why SAM was cut off, and the fix for that cause. `classify(err)`: busy (1011 high demand) / network (1006, WinError 1236, no close frame) / other. `on_drop`: busy twice in 10 min → `gemini.rest_live_model` 10 min and the next model; network → reconnect after 1 s; 3 network drops in 10 min → `[CONNECTION]` tells the user (once); an answer cut mid-way → `[RESUME]` after reconnecting (≤60 s old, no tool run twice). `on_barge(real, device)`: false → ratio ×1.3 for THAT output device (max 6), real → ×0.93; 3 false in 10 min → barge-in off for the session. `other_voice`: with a voice profile, a barge-in voice clearly below the owner's threshold (−0.08) is ignored. Stored in `memory/adaptations.json` (`barge_ratio_by_device`). |
 | `self_heal.py` | Detects a known problem's signal and applies its remedy; changes saved in `memory/adaptations.json` and re-applied at start: gate open ≥12 s with nothing understood → noise filter +0.3 (max 3.2); SAM could not hear and the filter held back ≥40% of the voice → filter −0.25 (min 1.4); clicking the noise meter puts it back to normal (1.9); a word heard instead of "sam" twice, each followed by a hand wake within 20 s → that word wakes SAM; voice rejected then hand wake → threshold −0.03 + phrase learnt; woke by itself and slept within 10 s unused → "wake up" confidence +0.03 (max 3×). |
 | `instance.py` | One SAM at a time + desktop ON/OFF control on 127.0.0.1:47631 (`ping` / `show` / `quit`). |
 | `platform_support.py` | Detects Wayland or missing macOS permissions; tells the user and the model. |
@@ -389,7 +391,7 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 ### Sending your voice
 `_listen_audio` opens `sd.InputStream(16000 Hz, mono, int16, blocksize 1024)` on the chosen mic (by name; falls back to default). The callback runs on the audio thread and applies these gates **in order**:
 1. **Wake-word asleep?** Feed the frame to the local detector only; nothing goes to Gemini.
-2. **Assistant speaking?** Not streamed, but `_barge_check` listens locally: the user clearly louder than SAM's own echo (5 of 7 blocks) → `interrupt()` and the held blocks are sent (**barge-in**, setting `barge_in`).
+2. **Assistant speaking?** Not streamed, but `_barge_check` listens locally: the user clearly louder than SAM's own echo (7 of 9 blocks) and near his own speaking level → `_barge_go` (voice check if a profile exists) → `interrupt()` and the held ~1 s is sent (**barge-in**, setting `barge_in`).
 3. **Echo tail active** (just stopped speaking, plus output latency plus 0.25 s)? Only pass the frame if `EchoGuard.is_user_speech()` says it is you.
 4. **Push-to-talk on and key not held?** Drop it.
 5. **Muted or phone mic active?** Drop it.
@@ -525,6 +527,7 @@ Constants are in `main.py` lines 145-230 (`SEND_SAMPLE_RATE`, `RECEIVE_SAMPLE_RA
 | **file_processor** | `file_path` (or the uploaded file), `action`, `instruction`, format, size and trim options | Images, PDF, DOCX, TXT, CSV, XLSX, JSON, code, audio, video, ZIP, PPTX. Uses `gemini.call` with a 90 s timeout. |
 | **web_search** | `query`, `mode` search/news/research/price/compare, `items`, `aspect` | Gemini grounded search (REST `SEARCH` ladder) plus DuckDuckGo (`ddgs`) in parallel, with a quota cooldown. |
 | **weather_report** | `city` | Opens a Google weather search in the browser (does not fetch data). |
+| **whatsapp** | `action` list_chats / open_chat / current, `name`, `index` | WhatsApp desktop app through UI Automation; open_chat is verified from the message box. Prompt: never browser_control for WhatsApp. |
 | **send_message** | `receiver`, `message_text`, `platform` | Background; WhatsApp tries `plugins/_whatsapp_core` (missing), otherwise blind keystrokes. Telegram, Signal, Discord: blind keystrokes. Instagram, Messenger: browser plus keystrokes. Result is `unverified`. |
 | **reminder** | `date` YYYY-MM-DD, `time` HH:MM, `message` | Creates an OS scheduled notification (Windows Task Scheduler, macOS LaunchAgent, Linux systemd) **and** a spoken "say" routine. |
 | **routines** | `action` add/list/update/remove/run/quiet…, `kind` say/prompt/task, timing fields | See §14. |
@@ -749,7 +752,8 @@ Other uses: **sidecar** (one-shot calls go to another model when Gemini's text q
 - **Learning from problems:** every wake event (ignored + the word heard, voice rejected, woke) goes to `core/self_heal`; so do hand wakes and sleeps. See the `self_heal.py` row in §4.
 - **Turn watch** (`main._run_turn_watch`, Gemini Live): after the user stops, if the server has neither transcribed nor answered within 1.2 s it sends `audio_stream_end` (forces the end of the turn); 4 s later still nothing → SAM says it could not hear and asks him to repeat (≥0.6 s of voice, at most once per 30 s; self-heal loosens the gate if it held his voice back); transcribed but unanswered for 6 s → SAM is told to answer or say what it did catch. 15 s of non-stop "talking" also ends the turn. The prompt says: never act on a misheard line.
 - **Noise meter** (header, next to the power button — `gui/widgets.NoiseMeter`, fed by `main._noise_meter_loop` 4x/s through `SamUI.set_noise`): QUIET / SOME NOISE / NOISY / TOO LOUD from the room's noise floor (`noise_gate.room_verdict`: <300, <700, <1500 RMS), MIC SILENT for a dead/muted mic. Bar = mic level now (green once it passes the filter); dim tick = room floor, bright tick = where the filter opens. Click → `main.noise_report`: mic, mute, push-to-talk, room, how much of the voice the filter held back, voice lock — and a filter self-heal made stricter goes back to normal.
-- **Barge-in** (`main._barge_check`, setting `barge_in`, default on): while SAM speaks, mic level / SAM's own playback level is learnt as the echo coupling; 5 of 7 blocks above 2.5x it (and above the room noise) = the user talking over SAM → `interrupt()` and the held blocks are sent so his first words are kept. Simulated: user at normal level stops SAM in 0.4–1.3 s, SAM's own echo (up to 1.2x) never did.
+- **Barge-in** (`main._barge_check`, setting `barge_in`, default on): while SAM speaks, mic level / SAM's loudest playback of the last 0.5 s is learnt as the echo coupling (70th percentile). The user = 7 of 9 blocks above coupling × ratio (2.0, learnt per output device), above the room noise, never in the first 1.5 s of an answer, and at least 45% of the owner's own speaking level (learnt while he talks to SAM — keeps TV / other people out, which matters on earphones where there is no echo to compare). `_barge_go` checks the voice when a profile exists, then `interrupt()` and the held ~1 s is sent so his first words are kept. `_barge_settle`: nothing transcribed within 5 s, or only SAM's own recent words (`_is_own_echo`) = false → `interrupt_doctor.on_barge`. The first version (instant playback, median, 5 of 7) cut SAM off ~55 times on 2026-12-26. Simulated: 54 echo cases, 0 false; user at normal level stops SAM in ~0.4 s; a speaker as loud at the mic as the user is not told apart.
+- **Interrupted by a dropped connection:** the session error handler asks `interrupt_doctor.on_drop` (busy server → next model; network → back in 1 s; cut answer → `[RESUME]` via `_run_after_reconnect`).
 - **Started asleep:** the startup routines (opening briefing) are held back and run once on the first wake (`RoutineEngine.woke()`).
 - **Push-to-talk** (`core/hotkey.py`): Ctrl+Space; global on Windows (polls `GetAsyncKeyState` 30 times a second), window-only elsewhere. With a local engine, the key release ends the turn.
 - **Echo guard** (`core/echo.py`): compares band energies of the mic against what is playing and calibrates itself. Used for the echo tail. Barge-in uses a simpler test (`main._barge_check`, mic level vs SAM's playback level) because the band-energy test could not tell two similar voices apart.

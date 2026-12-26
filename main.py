@@ -181,6 +181,17 @@ _LEVEL_FLOOR = 60.0
 _LEVEL_FULL  = 2600.0
 
 
+def _is_own_echo(heard: str, said: list) -> bool:
+    """True when most words of `heard` are words SAM itself just said — the
+    server transcribing SAM's own voice coming back through the mic."""
+    import re as _re
+    words = [w for w in _re.findall(r"\w+", heard.lower()) if len(w) > 1]
+    if not words:
+        return True
+    own = set(_re.findall(r"\w+", " ".join(said).lower()))
+    return sum(1 for w in words if w in own) / len(words) >= 0.7
+
+
 def _pcm_level(samples) -> float:
     """Map a block of int16 PCM samples to a 0.0–1.0 loudness level for the HUD
     waveform. Returns 0.0 on empty/invalid input so it can never raise."""
@@ -209,6 +220,12 @@ def _pcm_level(samples) -> float:
 # Extra time beyond the device's reported output latency before the microphone
 # is trusted again: covers room decay and the speaker's own settling.
 _TAIL_MARGIN = 0.25
+# Barge-in (main._barge_check). The mic must be BARGE_RATIO x the room's echo
+# coupling; each false barge-in (nothing new heard after it) raises the ratio
+# for the speaker in use (core/interrupt_doctor, saved in memory/adaptations.json).
+# How much harder it gets, per speaker/headset, lives in core/interrupt_doctor.
+BARGE_RATIO = 2.0
+BARGE_PROOF_S = 5.0                                # a real barge-in is transcribed within this
 
 # How long a sent turn may go unanswered before the session is presumed dead.
 #
@@ -851,9 +868,24 @@ class SamLive:
         except Exception:
             self._barge_in = True
         self._barge_votes: list[bool] = []
-        self._barge_buf: collections.deque = collections.deque(maxlen=12)
+        self._barge_buf: collections.deque = collections.deque(maxlen=16)   # ~1 s: enough to check the voice
         self._played: collections.deque = collections.deque(maxlen=200)   # (start, dur, rms) of output
         self._echo_ratios: collections.deque = collections.deque(maxlen=150)  # mic/output while SAM talks
+        self._barge_ratio = BARGE_RATIO      # raised by itself after false barge-ins (saved)
+        self._barge_pending_at = 0.0         # a barge-in waiting to be proven real
+        self._turn_open = False              # the user spoke and the answer is not complete
+        self._voice_levels: collections.deque = collections.deque(maxlen=400)  # owner's speaking level
+        self._last_request = ""              # what the user said last (for a cut answer)
+        self._last_request_at = 0.0
+        self._resume_cut_at = 0.0            # an answer was cut by a dropped connection
+        self._pending_tell = None            # something the doctor wants said after reconnect
+        self._doctor = None                  # core.interrupt_doctor (after self-heal)
+        try:
+            self._spk_key = get_output_device() or "default"
+        except Exception:
+            self._spk_key = "default"
+        self._speak_started = 0.0            # when SAM's current answer started sounding
+        self._recent_said: collections.deque = collections.deque(maxlen=60)  # (time, words) SAM said
         self._woke_at = 0.0
         # Learning from its own problems (core/self_heal) and the owner's voice
         # (core/voice_id): what was learnt before is put back in place now.
@@ -863,6 +895,8 @@ class SamLive:
             from core import self_heal, voice_id
             from core import wake_sam as _ws
             self._heal = self_heal.SelfHeal(notify=self.ui.write_log)
+            from core.interrupt_doctor import InterruptDoctor
+            self._doctor = InterruptDoctor(heal=self._heal)
             _ws.on_event = self._heal.on_wake_event
             voice_id.rewire_hook = self._wire_voice
             self._wire_voice()
@@ -1184,6 +1218,8 @@ class SamLive:
         v, g = self._voice, self._gate
         if self._heal is not None:
             self._heal.apply_saved(g, v)
+            if self._doctor is not None:
+                self._barge_ratio = self._doctor.ratio_for(self._spk_key)
         _ws.voice_check = v.verify if (v is not None and get_voice_check_wake()) else None
         if g is not None:
             g.on_segment = v.submit_segment if v is not None else None
@@ -1428,6 +1464,8 @@ class SamLive:
                     self.ui.write_log(f"SYS: {msg}")
                     self.plugin_say(f"[VOICE PROFILE] {msg} Tell the user in one short sentence.")
                 self._was_enrolling = enrolling
+            if self._barge_pending_at and time.monotonic() - self._barge_pending_at > BARGE_PROOF_S:
+                self._barge_settle(None)        # nothing heard after it: a false barge-in
             if self._heal is not None:          # a known problem back? fix it (core/self_heal)
                 self._heal.tick(awake=self._awake or not self._wake_enabled,
                                 seconds_since_understood=time.monotonic() - self._last_heard)
@@ -1936,7 +1974,10 @@ class SamLive:
 
     def set_speaking(self, value: bool):
         with self._speaking_lock:
+            was = self._is_speaking
             self._is_speaking = value
+        if value and not was:
+            self._speak_started = time.time()
         if value:
             self._tail_until = 0.0
         else:
@@ -2027,43 +2068,123 @@ class SamLive:
         the audio thread: cheap, never raises.
 
         How it tells him from SAM's own voice coming back through the mic: the
-        ratio mic level / what SAM is playing at that moment is learnt while SAM
-        talks (the room's echo coupling — median of the last ~10 s). Someone
-        talking over SAM pushes that ratio well above it (BARGE_RATIO) for
-        BARGE_BLOCKS blocks in a row, and the mic must also clear the room's
-        noise. Spectrum-based EchoGuard alone could not separate two similar
-        voices, and its 0-1 level saturates, so raw RMS is used."""
-        BARGE_RATIO, BARGE_BLOCKS, WINDOW, WARM = 2.5, 5, 7, 30
+        ratio mic level / what SAM is playing is learnt while SAM talks (the
+        room's echo coupling). Someone talking over SAM pushes that ratio well
+        above it, for most of ~0.6 s, and the mic must also clear the room's
+        noise.
+
+        The first version compared against what was playing at that exact
+        instant and took the median as the coupling: on laptop speakers the
+        echo arrives late and the room rings on, so a quiet syllable right
+        after a loud one looked like a second voice and SAM cut itself off
+        ~25 times in one evening. Now: the loudest playback of the last 0.5 s,
+        the 70th percentile of the echo ratios, 7 of 9 blocks, never in the
+        first 1.5 s of an answer, and a ratio that rises by itself after every
+        false barge-in (_barge_settle)."""
+        WINDOW, NEED, WARM, LOOKBACK, SETTLE = 9, 7, 40, 0.5, 1.5
         try:
             if not self._barge_in or self.ui.muted or self._phone_active:
                 return b""
             now = time.time() if now is None else now
             self._barge_buf.append(indata.copy())
             rms = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2)))
-            playing = [r for (t0, d, r) in list(self._played) if t0 - 0.1 <= now <= t0 + d + 0.35]
+            # everything that could still be sounding (late device + room ring)
+            playing = [r for (t0, d, r) in list(self._played)
+                       if t0 - 0.15 <= now and t0 + d + LOOKBACK >= now]
             out = max(playing) if playing else 0.0
-            if out < 200.0:                    # a pause in SAM's speech: nothing to compare
+            if out < 200.0:                    # SAM silent for a while: nothing to compare
                 return b""
             ratio = rms / out
-            coupling = float(np.median(self._echo_ratios)) if len(self._echo_ratios) >= WARM else None
+            ratios = self._echo_ratios
+            coupling = float(np.percentile(np.fromiter(ratios, float), 70)) if len(ratios) >= WARM else None
             gate = self._gate
             floor = gate.floor if gate is not None else 0.0
-            user = (coupling is not None and ratio > max(coupling * BARGE_RATIO, 0.05)
-                    and rms >= max(350.0, floor * 2.4))
+            settled = now - self._speak_started >= SETTLE if self._speak_started else True
+            # His own level, learnt while he talks to SAM: a voice at less than
+            # half of it is someone further away (TV, people in the room).
+            levels = self._voice_levels
+            own = 0.45 * float(np.median(np.fromiter(levels, float))) if len(levels) >= 60 else 0.0
+            user = (coupling is not None and settled
+                    and ratio > max(coupling * self._barge_ratio, 0.08)
+                    and rms >= max(450.0, floor * 3.0, own))
             votes = self._barge_votes
             votes.append(bool(user))
             if len(votes) > WINDOW:
                 del votes[0]
             if not user:
-                self._echo_ratios.append(ratio)   # learn only from blocks that are just echo
-            if sum(votes) < BARGE_BLOCKS:         # 5 of the last 7 blocks (~0.45 s)
+                ratios.append(ratio)              # learn only from blocks that are just echo
+            if sum(votes) < NEED:                 # 7 of the last 9 blocks (~0.45 s)
                 return b""
             votes.clear()
+            print(f"[SAM] barge-in: mic {rms:.0f} / playing {out:.0f} = {ratio:.2f} "
+                  f"(echo {coupling:.2f} x {self._barge_ratio:.1f})")
+            self._barge_pending_at = time.monotonic()
             held = b"".join(b.tobytes() for b in self._barge_buf)
             self._barge_buf.clear()
             return held
         except Exception:
             return b""
+
+    def _barge_go(self, held: bytes, loop) -> None:
+        """A barge-in was detected: if a voice profile exists and the voice is
+        clearly someone else's (TV, people in the room), keep talking;
+        otherwise stop and send what the user said. Runs on its own thread
+        (the voice check takes ~0.1-0.3 s; the audio thread must not wait)."""
+        try:
+            v, doc = self._voice, self._doctor
+            if v is not None and doc is not None and getattr(v, "ready", False):
+                verdict, score = v.verify(held)
+                if doc.other_voice(verdict, score, v.threshold):
+                    self._barge_pending_at = 0.0
+                    print(f"[SAM] barge-in ignored — not your voice ({score:.2f}).")
+                    return
+        except Exception as e:
+            print(f"[SAM] barge-in voice check skipped: {e}")
+        print("[SAM] ✋ You talked over me — stopping to listen.")
+        loop.call_soon_threadsafe(self.interrupt)
+        loop.call_soon_threadsafe(self.out_queue.put_nowait, {"data": held, "mime_type": "audio/pcm"})
+
+    def _barge_settle(self, heard: str | None) -> None:
+        """Was the last barge-in the user? `heard` is what the server then
+        transcribed (None = nothing within BARGE_PROOF_S). Nothing heard, or
+        only SAM's own recent words (its echo, transcribed), means it was
+        false. core/interrupt_doctor then makes interrupting harder for the
+        speaker in use (a real one makes it a little easier again), and pauses
+        barge-in for the session when false ones keep coming."""
+        at, self._barge_pending_at = self._barge_pending_at, 0.0
+        if not at:
+            return
+        false = heard is None or _is_own_echo(heard, [t for (w, t) in self._recent_said
+                                                        if at - 30.0 <= w <= at + 2.0])
+        doc = self._doctor
+        if doc is None:
+            return
+        self._barge_ratio = doc.on_barge(real=not false, device=self._spk_key)
+        if false:
+            print(f"[SAM] barge-in was my own echo — interrupting is now harder (x{self._barge_ratio}).")
+        if doc.barge_paused and self._barge_in:
+            self._barge_in = False
+            self.ui.write_log("SYS: barge-in paused for this session — my own voice kept "
+                              "triggering it. Restarting SAM turns it back on.")
+
+    async def _run_after_reconnect(self) -> None:
+        """Once a new session is up: give back an answer a dropped connection
+        cut off, and say what the interrupt doctor wants said."""
+        await asyncio.sleep(2.0)
+        doc = self._doctor
+        try:
+            if self._resume_cut_at and doc is not None:
+                note = doc.resume_note(self._last_request, self._resume_cut_at, time.monotonic())
+                self._resume_cut_at = 0.0
+                if note:
+                    print("[SAM] 🔁 Giving back the answer the dropped connection cut off.")
+                    self.plugin_say(note)
+                    await asyncio.sleep(1.0)
+            if self._pending_tell:
+                tell, self._pending_tell = self._pending_tell, None
+                self.plugin_say(f"[CONNECTION] {tell}")
+        except Exception as e:
+            print(f"[SAM] after-reconnect note failed: {e}")
 
     def interrupt(self) -> None:
         """Stop SAM mid-speech: drain queued audio and open mic immediately."""
@@ -2614,10 +2735,8 @@ class SamLive:
                 # it are sent once SAM stops, so his first words are not lost.
                 held = self._barge_check(indata)
                 if held:
-                    print("[SAM] ✋ You talked over me — stopping to listen.")
-                    loop.call_soon_threadsafe(self.interrupt)
-                    loop.call_soon_threadsafe(
-                        self.out_queue.put_nowait, {"data": held, "mime_type": "audio/pcm"})
+                    threading.Thread(target=self._barge_go, args=(held, loop),
+                                     daemon=True, name="barge-in").start()
                 return              # nothing else is streamed while SAM talks
 
             # ── Echo tail ────────────────────────────────────────────────────
@@ -2649,6 +2768,12 @@ class SamLive:
                 # hears the end of the turn even in a noisy room (core/noise_gate).
                 gate = self._gate
                 data = gate.process(indata) if gate is not None else indata.tobytes()
+                # How loud the owner is when he talks to SAM — barge-in later
+                # ignores voices much quieter than that (people further away, TV).
+                if gate is not None and gate.is_open:
+                    lv = getattr(self, "_mic_rms", 0.0)
+                    if lv > 0:
+                        self._voice_levels.append(lv)
                 loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
                     {"data": data, "mime_type": "audio/pcm"}
@@ -2802,6 +2927,7 @@ class SamLive:
                             # twice AND made the avatar mouth it twice.
                             if txt and not _is_repeat_chunk(txt, out_buf):
                                 out_buf.append(txt)
+                                self._recent_said.append((time.monotonic(), txt))
                                 # Hand the words to the mouth as they arrive, so
                                 # the avatar can form the consonants the audio
                                 # alone cannot show. Pure string work — it adds
@@ -2814,8 +2940,16 @@ class SamLive:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
                                 self._last_heard = self._last_user_speech
+                                now_m = time.monotonic()
+                                self._last_request = ((self._last_request + " ")
+                                                      if now_m - self._last_request_at < 4.0 else "") + txt
+                                self._last_request_at = now_m
+                                self._turn_open = True
+                                if self._barge_pending_at:
+                                    self._barge_settle(txt)
 
                         if sc.turn_complete:
+                            self._turn_open = False
                             if self._turn_done_event:
                                 self._turn_done_event.set()
 
@@ -2897,6 +3031,15 @@ class SamLive:
 
         _spk_name = get_output_device()
         _spk_dev  = audio_devices.resolve(_spk_name, "output")
+        # Barge-in learns per speaker/headset (core/interrupt_doctor): earphones
+        # need almost no protection from echo, laptop speakers a lot.
+        try:
+            self._spk_key = _spk_name or sd.query_devices(kind="output")["name"]
+        except Exception:
+            self._spk_key = _spk_name or "default"
+        if self._doctor is not None:
+            self._barge_ratio = self._doctor.ratio_for(self._spk_key)
+            print(f"[SAM] 🔊 Barge-in for '{self._spk_key}': x{self._barge_ratio}")
         if _spk_dev is not None:
             print(f"[SAM] 🔊 Output device: {_spk_name}")
 
@@ -3775,6 +3918,7 @@ class SamLive:
                         tg.create_task(self._run_background_monitor())
                         tg.create_task(self._run_proactive_mode())
                     tg.create_task(self._run_sleep_watch())
+                    tg.create_task(self._run_after_reconnect())
                     if self._engine_caps is None:          # Gemini Live only
                         tg.create_task(self._run_turn_watch())
                     tg.create_task(self._push_status())
@@ -3850,6 +3994,28 @@ class SamLive:
                 err_str = str(e)
                 print(f"[SAM] Error ({type(e).__name__}): {e}")
                 traceback.print_exc()
+
+                # Why was SAM cut off, and what fixes it here (core/interrupt_doctor):
+                # a busy server twice → rest this model and take the next one;
+                # a network blip → come straight back; an answer cut halfway →
+                # give it again once reconnected.
+                _doc_act = None
+                if self._doctor is not None:
+                    with self._speaking_lock:
+                        _mid = self._is_speaking
+                    _doc_act = self._doctor.on_drop(err_str, live_model, _mid or self._turn_open)
+                    self._turn_open = False
+                    if _doc_act["resume"]:
+                        self._resume_cut_at = time.monotonic()
+                    if _doc_act["tell"]:
+                        self._pending_tell = _doc_act["tell"]
+                    if _doc_act["rest_model"]:
+                        _gemini.rest_live_model(live_model, _doc_act["rest_model"])
+                        nxt = _gemini.live_model()
+                        self.ui.write_log(f"SYS: Google's server is busy — switching to "
+                                          f"{nxt.split('/')[-1]} for a while.")
+                        self._conn_backoff = 0
+                        continue
 
                 # Out of quota, or this model is not available to this key —
                 # step down the ladder and reconnect straight away. This is the
@@ -3930,6 +4096,9 @@ class SamLive:
                     )
                 else:
                     self._conn_backoff = 3
+                if (_doc_act is not None and _doc_act["backoff"] is not None
+                        and self._engine_mode() != "auto"):
+                    self._conn_backoff = _doc_act["backoff"]
             finally:
                 self.session = None
                 # Only save if there was a real conversation (≥3 turns)

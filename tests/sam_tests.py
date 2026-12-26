@@ -547,33 +547,151 @@ def test_noise_gate() -> None:
     check(len(said_b) == 1 and "NO_REPLY" in said_b[0] and "kal ka mausam" in said_b[0],
           "heard but no answer -> SAM is told to answer or say what it did catch")
 
-    # Barge-in: talking over SAM stops it; its own echo does not
+    # Barge-in: talking over SAM stops it; its own echo does not — also when
+    # the echo comes late (device latency) and the room rings on (laptop).
     import collections as _c
-    def barge(user_gain, echo_gain=0.4):
-        r = np.random.default_rng(3)
-        f = _types.SimpleNamespace(_barge_in=True, ui=_types.SimpleNamespace(muted=False), _phone_active=False,
-                                   _gate=None, _barge_buf=_c.deque(maxlen=12), _barge_votes=[],
-                                   _played=_c.deque(maxlen=200), _echo_ratios=_c.deque(maxlen=150))
-        for k in range(200):                                   # ~13 s of SAM talking
+    def fake():
+        return _types.SimpleNamespace(_barge_in=True, ui=_types.SimpleNamespace(muted=False, write_log=lambda m: None),
+                                      _phone_active=False, _gate=None, _barge_buf=_c.deque(maxlen=12),
+                                      _barge_votes=[], _played=_c.deque(maxlen=200),
+                                      _echo_ratios=_c.deque(maxlen=150), _barge_ratio=main.BARGE_RATIO,
+                                      _speak_started=0.0, _barge_pending_at=0.0,
+                                      _voice_levels=_c.deque(maxlen=400))
+    def barge(user_gain, echo_gain=0.4, delay=0, ring=0.0, seed=3, f=None):
+        r = np.random.default_rng(seed)
+        f = f or fake()
+        outs = []
+        for k in range(260):                                   # ~17 s of SAM talking
             t = k * 0.064
-            env = 0.5 + 0.5 * abs(np.sin(k / 4.0))             # syllables
+            env = 0.15 + 0.85 * abs(np.sin(k / 3.0)) ** 3      # loud syllables, quiet gaps
             out = r.normal(0, 3000 * env, 1024)
+            outs.append(out)
             f._played.append((t, 0.064, float(np.sqrt(np.mean(out ** 2)))))
-            mic = out * echo_gain + r.normal(0, 150, 1024)
-            if user_gain and k >= 120:
+            src_ = outs[k - delay] if k >= delay else out * 0
+            tail = outs[k - delay - 2] if k >= delay + 2 else out * 0
+            mic = (src_ + ring * tail) * echo_gain + r.normal(0, 150, 1024)
+            if user_gain and k >= 180:
                 mic = mic + user_gain * 4000 * np.sin(np.arange(1024) * 0.2 + k)
             held = main.SamLive._barge_check(f, np.clip(mic, -32768, 32767).astype(np.int16).reshape(-1, 1),
                                              now=t + 0.05)
             if held:
                 return k, held
         return None, b""
-    k_none, _ = barge(0)
+    echo_cases = [(g, d, rg, sd) for g in (0.3, 0.8, 1.2) for d in (0, 3) for rg in (0.0, 0.6) for sd in (3, 4)]
+    false_hits = [c for c in echo_cases if barge(0, *c)[0] is not None]
+    check(not false_hits, f"SAM's own voice never interrupts it — late echo and room ring too "
+                          f"({len(echo_cases)} cases, false: {false_hits})")
     k_user, held = barge(1.0)
-    check(k_none is None, "SAM's own voice through the speakers does not interrupt it")
-    check(k_user is not None and 120 <= k_user <= 130 and len(held) >= 5 * 2048,
-          "the user talking over SAM stops it within ~0.6 s, and his first words are kept")
+    check(k_user is not None and 180 <= k_user <= 195 and len(held) >= 7 * 2048,
+          f"the user talking over SAM stops it within ~1 s, and his first words are kept (block {k_user})")
+    k_late, _ = barge(0.7, echo_gain=0.4, delay=3)
+    check(k_late is not None, "the user still stops SAM when the echo comes late")
+    check(main._is_own_echo("bhai screen par VS code dikh raha", ["Bhai, mujhe screen par VS Code dikh raha hai"])
+          and not main._is_own_echo("WhatsApp kholo pehli chat", ["Bhai, mujhe screen par VS Code dikh raha hai"]),
+          "what the server heard is told apart from SAM's own words")
+    # someone further away (TV, people in the room) is quieter than the owner
+    f_tv = fake()
+    f_tv._voice_levels.extend([6000.0] * 100)               # owner's level, learnt
+    k_tv, _ = barge(0.5, f=f_tv)                            # a voice at ~2800 RMS
+    check(k_tv is None, "a voice much quieter than the owner's own does not stop SAM (TV / others)")
+    f_me = fake()
+    f_me._voice_levels.extend([3000.0] * 100)
+    k_me, _ = barge(1.0, f=f_me)
+    check(k_me is not None, "the owner at his usual level still stops SAM")
+    from core.interrupt_doctor import InterruptDoctor
+    f = fake()
+    saved = []
+    heal = _types.SimpleNamespace(data={}, _save=lambda: saved.append(1), _learnt=lambda *a: None)
+    f._doctor, f._spk_key = InterruptDoctor(heal=heal, log=lambda m: None), "Speakers (Realtek)"
+    f._recent_said = _c.deque([(main.time.monotonic(), "Bhai, mujhe screen par VS Code dikh raha hai")])
+    for i in range(3):
+        f._barge_pending_at = main.time.monotonic()
+        main.SamLive._barge_settle(f, None if i != 1 else "screen par VS code")
+    check(f._barge_ratio > main.BARGE_RATIO
+          and heal.data["barge_ratio_by_device"]["speakers (realtek)"] == f._barge_ratio,
+          f"a false barge-in makes interrupting harder for that speaker, and it is remembered (x{f._barge_ratio})")
+    check(f._barge_in is False, "three false barge-ins in 10 minutes: barge-in rests for the session")
+    check(f._doctor.ratio_for("Headphones (realme Buds T110)") == main.BARGE_RATIO,
+          "earphones keep their own setting — the speakers' fix does not deafen them")
+    f2 = fake()
+    f2._doctor, f2._spk_key, f2._recent_said = InterruptDoctor(heal=heal, log=lambda m: None), "Speakers (Realtek)", _c.deque()
+    before = f2._doctor.ratio_for("Speakers (Realtek)")
+    f2._barge_pending_at = main.time.monotonic()
+    main.SamLive._barge_settle(f2, "WhatsApp kholo")
+    check(f2._barge_ratio < before, "a real interruption makes it a little easier again")
     src = (ROOT / "main.py").read_text(encoding="utf-8")
     check("gate.process(indata)" in src, "the live mic path goes through the gate")
+
+
+def test_whatsapp_chats() -> None:
+    section("WhatsApp desktop: list and open chats, verified")
+    from actions import whatsapp as W
+    r = W.parse_row("5 unread messages TCL $$ Unique Team 5:51 pm Arvind Bhatt Sir Unique :\xa0 Still pending")
+    check(r == {"unread": 5, "chat": "TCL $$ Unique Team", "time": "5:51 pm",
+                "last": "Arvind Bhatt Sir Unique :  Still pending"}, "a chat row is read: unread, name, time, last")
+    check(W.parse_row("SMS 5:37 pm hi")["chat"] == "SMS" and W.parse_row("SMS 5:37 pm hi")["unread"] == 0,
+          "a read chat has 0 unread")
+    check(W.parse_row("1 unread message Mom Yesterday ok")["chat"] == "Mom", "'Yesterday' rows parse")
+    check(W.chat_from_composer("Type a message to group SMS") == "SMS"
+          and W.chat_from_composer("Type a message to Rahul") == "Rahul",
+          "the open chat is read back from the message box")
+    check(W.parse_index("pehli") == 1 and W.parse_index("doosri") == 2 and W.parse_index("3") == 3
+          and W.parse_index("last") == -1, "'pehli / doosri / 3 / last' chat positions")
+    check(W.match_score("tcl", "TCL $$ Unique Team") == 2 and W.match_score("unique team", "TCL $$ Unique Team") == 1
+          and W.match_score("rahul", "TCL $$ Unique Team") == 0, "a spoken name matches part of a chat name")
+    W_win = W._window
+    W._window = lambda: None
+    W._ensure_window = lambda: (None, "WhatsApp did not open")
+    try:
+        check("did NOT happen" in W.whatsapp({"action": "open_chat", "index": "1"}),
+              "WhatsApp missing -> a clear failure, never 'opened'")
+    finally:
+        W._window = W_win
+        import importlib
+        importlib.reload(W)
+    check("Never use browser_control for WhatsApp" in (ROOT / "prompts" / "prompt.txt").read_text(encoding="utf-8"),
+          "the prompt sends WhatsApp chats to the whatsapp tool")
+    import sam_skills.multitask_controller as mt
+    check("Nothing was done yet" in mt.run({"commands": "open first chat"}),
+          "multitask skill no longer claims work it did not do")
+
+
+def test_interrupt_doctor() -> None:
+    section("Interrupt doctor: why SAM was cut off, and the fix for that cause")
+    import types as _types
+    from core import interrupt_doctor as D
+    check(D.classify("1011 None. This model is currently experiencing high demand") == "busy"
+          and D.classify("1006 None. abnormal closure [internal]") == "network"
+          and D.classify("[WinError 1236] The network connection was aborted") == "network"
+          and D.classify("no close frame received or sent") == "network"
+          and D.classify("INVALID_ARGUMENT bad field") == "other", "drops are told apart: busy server / network / other")
+    clock = [1000.0]
+    heal = _types.SimpleNamespace(data={}, _save=lambda: None, _learnt=lambda *a: None)
+    d = D.InterruptDoctor(heal=heal, log=lambda m: None, now=lambda: clock[0])
+    a1 = d.on_drop("1011 high demand", "models/live-a", mid_answer=True)
+    check(a1["rest_model"] == 0 and a1["resume"], "first busy drop: reconnect, and give the cut answer again")
+    clock[0] += 60
+    a2 = d.on_drop("1011 high demand", "models/live-a", mid_answer=False)
+    check(a2["rest_model"] > 0 and not a2["resume"], "busy twice in 10 min: that model rests, the next one is used")
+    n = [d.on_drop("1006 abnormal closure", "m", mid_answer=False) for _ in range(3)]
+    check(all(x["backoff"] == 1.0 for x in n), "network blip: reconnect after 1 s, not a growing wait")
+    check(n[0]["tell"] is None and n[2]["tell"] and "Wi-Fi" in n[2]["tell"],
+          "third network drop in 10 min: the user is told the Wi-Fi is the problem (once)")
+    check(d.on_drop("1006", "m", False)["tell"] is None, "... and not again every time")
+    note = d.resume_note("kal ka mausam batao", cut_at=100.0, now=110.0)
+    check(note and note.startswith("[RESUME]") and "kal ka mausam" in note and "twice" in note,
+          "the cut answer is asked for again, without running a tool twice")
+    check(d.resume_note("x", cut_at=100.0, now=400.0) is None, "an old cut answer is not repeated")
+    check(d.other_voice(False, 0.20, 0.50) is True and d.other_voice(False, 0.47, 0.50) is False
+          and d.other_voice(None, None, 0.5) is False and d.other_voice(True, 0.7, 0.5) is False,
+          "only a voice clearly not the owner's is ignored; unsure = let him interrupt")
+    import main
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    check("self._doctor.on_drop(" in src and "_run_after_reconnect" in src and "rest_live_model" in src,
+          "main asks the doctor on every dropped session and acts on it")
+    from core import gemini as G
+    G.rest_live_model("models/test-live", 5)
+    check(G._cooling("models/test-live"), "a resting live model is skipped")
 
 
 def test_noise_meter() -> None:
@@ -1496,6 +1614,8 @@ TESTS = [
     test_wake_word_hey_sam,
     test_noise_gate,
     test_noise_meter,
+    test_interrupt_doctor,
+    test_whatsapp_chats,
     test_learning_from_problems_and_voice,
     test_background_start_and_sleep,
     test_gestures,

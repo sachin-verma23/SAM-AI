@@ -49,7 +49,7 @@
       "title": "Talking over SAM did not stop it",
       "symptom": "SAM kept speaking while the user tried to interrupt; nothing he said reached the model.",
       "cause": "The mic was not streamed while SAM spoke (to avoid it hearing its own echo), and nothing watched for the user.",
-      "fix": "main._barge_check: learn the room's echo coupling (mic level / what SAM is playing, median) while SAM talks; 5 of 7 blocks well above it (2.5x) and above the room noise = the user -> interrupt() and send the held blocks so his first words are not lost. Spectrum-only EchoGuard could not separate two similar voices and its 0-1 level saturated. interrupt() discards the rest of the answer only if the server is still sending it.",
+      "fix": "main._barge_check: learn the room's echo coupling (mic level / what SAM is playing, median) while SAM talks; 5 of 7 blocks well above it (2.5x) and above the room noise = the user -> interrupt() and send the held blocks so his first words are not lost. Spectrum-only EchoGuard could not separate two similar voices and its 0-1 level saturated. interrupt() discards the rest of the answer only if the server is still sending it. Second version (after SAM cut itself off ~25 times in an evening): compare with the loudest playback of the last 0.5 s (late echo, room ring), 70th-percentile coupling, 2.0x, 7 of 9 blocks, not in the first 1.5 s of an answer.",
       "files": [
         "main.py",
         "core/echo.py"
@@ -60,6 +60,25 @@
         "beech",
         "rok",
         "chup"
+      ]
+    },
+    {
+      "id": "false-barge-in",
+      "title": "SAM stopped talking though nobody interrupted",
+      "symptom": "Answers cut off mid-sentence again and again; log shows 'You talked over me' while the user was silent.",
+      "cause": "Barge-in took SAM's own echo through laptop speakers for the user's voice.",
+      "fix": "main._barge_settle: after a barge-in, nothing transcribed within 5 s, or only SAM's own recent words, = false. core/interrupt_doctor raises the barge ratio x1.3 for THAT output device (max 6, barge_ratio_by_device in memory/adaptations.json) and lowers it x0.93 after a real one; 3 false in 10 min = barge-in off for the session. Setting barge_in=false turns it off for good.",
+      "signal": "false_barge_in",
+      "remedy": "raise_barge_ratio",
+      "files": [
+        "main.py"
+      ],
+      "tags": [
+        "interrupt",
+        "barge-in",
+        "echo",
+        "beech mein ruk",
+        "kat"
       ]
     },
     {
@@ -207,6 +226,68 @@
         "sleep",
         "lock",
         "skill"
+      ]
+    },
+    {
+      "id": "other-voice-barge-in",
+      "title": "Someone else's voice cut SAM off",
+      "symptom": "SAM stopped mid-answer when a TV or another person spoke; the transcripts were not the owner's words.",
+      "cause": "With earphones there is almost no echo, so the echo test passed for any loud sound at the mic.",
+      "fix": "main._barge_check learns the owner's speaking level while he talks to SAM and ignores voices under 45% of it; with a voice profile, main._barge_go checks the voice and keeps talking when it is clearly someone else (core/interrupt_doctor.other_voice).",
+      "signal": "other_voice_barge_in",
+      "remedy": "ignore_other_voice",
+      "files": [
+        "main.py",
+        "core/interrupt_doctor.py"
+      ],
+      "tags": [
+        "interrupt",
+        "barge-in",
+        "tv",
+        "koi aur",
+        "earphones"
+      ]
+    },
+    {
+      "id": "live-server-busy",
+      "title": "Google's live server dropped SAM (1011 high demand)",
+      "symptom": "SAM went quiet mid-answer and reconnected; log: 1011 This model is currently experiencing high demand.",
+      "cause": "The Gemini Live model was overloaded.",
+      "fix": "core/interrupt_doctor.on_drop: two busy drops of one model in 10 min -> gemini.rest_live_model for 10 min, reconnect at once on the next model; a cut answer is given again after reconnecting ([RESUME]).",
+      "signal": "live_busy",
+      "remedy": "rest_live_model",
+      "files": [
+        "core/interrupt_doctor.py",
+        "core/gemini.py",
+        "main.py"
+      ],
+      "tags": [
+        "1011",
+        "high demand",
+        "disconnect",
+        "interrupt",
+        "connection"
+      ]
+    },
+    {
+      "id": "network-drops",
+      "title": "The internet kept dropping and cut SAM off",
+      "symptom": "Log: 1006 abnormal closure / WinError 1236 / no close frame; SAM reconnected and forgot what it was saying.",
+      "cause": "A network blip on the user's side (Wi-Fi).",
+      "fix": "core/interrupt_doctor.on_drop: reconnect after 1 s instead of a growing back-off; the cut answer is given again ([RESUME]); after 3 drops in 10 min SAM tells the user the Wi-Fi is the problem ([CONNECTION]).",
+      "signal": "network_drop",
+      "remedy": "fast_reconnect_and_resume",
+      "files": [
+        "core/interrupt_doctor.py",
+        "main.py"
+      ],
+      "tags": [
+        "1006",
+        "network",
+        "wifi",
+        "internet",
+        "disconnect",
+        "interrupt"
       ]
     }
   ]
