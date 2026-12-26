@@ -10,7 +10,7 @@ passed a syntax check and did nothing when used.
 - `main.py` holds the voice session on an asyncio event loop in a background
   thread. The window — the `gui/` package, built by `ui.py` — lives on the
   **Qt main thread**.
-- Tools — `actions/*.py` and `plugins/*.py` — run on **worker threads**, never
+- Tools — `actions/*.py`, `plugins/*.py` and `sam_skills/*.py` — run on **worker threads**, never
   on the Qt main thread.
 - There is exactly **one** `QApplication`, created by `ui.py`.
 - Long work the user asks for in the background — research, drafting — is the
@@ -18,7 +18,7 @@ passed a syntax check and did nothing when used.
 
 ## Threading: the rule that breaks most generated code
 
-Code in `actions/` and `plugins/` must **never create or touch a Qt widget**.
+Code in `actions/`, `plugins/` and `sam_skills/` must **never create or touch a Qt widget**.
 That means no `QApplication`, `QWidget`, `QMainWindow`, `QDialog`, `QThread` or
 anything else from `PyQt6.QtWidgets` or `PyQt6.QtGui`. Creating a widget from a
 worker thread prints `QObject::setParent: Cannot set parent, new parent is in a
@@ -69,6 +69,24 @@ Helper modules may live beside it with a leading underscore
 A new plugin is **enabled automatically** the moment its file exists — nothing
 needs to be registered or switched on. Never edit `config/api_keys.json` to
 "enable" one; that file holds the user's API keys and settings.
+
+## SAM's own skills (`sam_skills/`)
+
+Skills SAM writes for itself live in `sam_skills/<name>.py` — same format as a
+plugin. They are written, checked and repaired by `core/skill_engine.py`, never
+by hand-editing on a self-update branch:
+
+- checks before a skill goes live: compile, no Qt, nothing destructive, pyflakes
+  (undefined names), and a real run in a child process (`core/skill_smoke.py`,
+  with mouse, keyboard, browser and Gemini stubbed);
+- a skill is loaded live (`PluginRegistry.load`) — no restart;
+- unlike a plugin, a skill should let **unexpected** errors propagate: the
+  registry catches them, tells the user and repairs the skill automatically;
+- `core/self_update` ignores `sam_skills/` (its own branch never touches them);
+- a skill reaches GitHub only through `manage_skill` action=push.
+
+Project layout: docs in `docs/`, system prompts in `prompts/`, hand-written
+plugins in `plugins/`, SAM's skills in `sam_skills/`.
 
 ## Asking a model for something
 

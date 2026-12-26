@@ -161,8 +161,15 @@ class ActionRegistry:
         try:
             return _call_handler(rec.handler, parameters, ctx or {}) or "Done."
         except Exception as e:
+            tb = traceback.format_exc()
             self._logger(f"Action '{name}' crashed during run(): {e}")
-            traceback.print_exc()
+            print(tb)
+            hook = getattr(self, "on_crash", None)   # main.py: core/self_update.auto_fix
+            if hook is not None:
+                try:
+                    hook(name, e, tb)
+                except Exception as hook_error:
+                    self._logger(f"self-debug hook failed: {hook_error}")
             return f"Tool '{name}' failed: {e}"
 
 

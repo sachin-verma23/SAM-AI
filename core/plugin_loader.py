@@ -12,6 +12,7 @@ import importlib.util
 import inspect
 import re
 import sys
+import threading
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +70,8 @@ class PluginRecord:
     #          is in force. Nothing is deleted: Gemini still gets the full text.
     tier: Optional[str] = None
     brief: Optional[str] = None
+    path: str = ""                    # full path, so a skill can be reloaded or repaired
+    package: str = "plugins"          # "plugins" (hand-written) or "sam_skills" (SAM's own)
 
 
 class PluginRegistry:
@@ -82,6 +85,12 @@ class PluginRegistry:
         # the user has to know about are sent to it. Defaults to dropping them,
         # which keeps every existing single-sink caller working unchanged.
         self._notify = notify or (lambda _msg: None)
+        self._core_names: set[str] = set()
+        self._lock = threading.RLock()
+        # Called as on_crash(name, exc, traceback_text, parameters) when a
+        # skill's run() raises — main.py points it at core/skill_engine.repair,
+        # so SAM fixes its own skills.
+        self.on_crash: Optional[Callable[[str, Exception, str, dict], None]] = None
 
     # -- called by main.py at LiveConnectConfig build time --
     def get_tool_declarations(self) -> list[dict]:
@@ -123,10 +132,54 @@ class PluginRegistry:
         try:
             return _call_run(rec.run, parameters, player, session_memory) or "Done."
         except Exception as e:
+            tb = traceback.format_exc()
             self._logger(f"Plugin '{name}' crashed during run(): {e}")
+            print(tb)
+            hook = self.on_crash
+            if hook is not None and rec.package == "sam_skills":
+                try:
+                    hook(name, e, tb, dict(parameters or {}))
+                except Exception as hook_error:
+                    self._logger(f"repair hook failed: {hook_error}")
+                return (f"The '{name}' skill hit an error ({type(e).__name__}: {e}). "
+                        f"SAM is fixing it now and will say when it works again.")
             self._notify(f"Plugin '{name}' failed — see the console for details.")
-            traceback.print_exc()
             return f"The '{name}' plugin failed: {e}"
+
+    # -- live changes: SAM adds, repairs and removes its own skills while running --
+    def record(self, name: str) -> Optional[PluginRecord]:
+        return self._plugins.get(name)
+
+    def load(self, path: Path) -> str:
+        """Load or reload one file now. '' when it is live, otherwise why not."""
+        path = Path(path)
+        rec = _load_one(path, path.parent.name)
+        with self._lock:
+            if rec.valid and rec.name in self._core_names:
+                rec = PluginRecord(name=rec.name, file=path.name,
+                                   error=f"Name '{rec.name}' collides with a core tool.")
+            elif rec.valid and rec.name in self._plugins and \
+                    Path(self._plugins[rec.name].path) != path:
+                rec = PluginRecord(name=rec.name, file=path.name,
+                                   error=f"Name '{rec.name}' is already used by "
+                                         f"{self._plugins[rec.name].file}.")
+            self._all_records = [r for r in self._all_records
+                                 if not (r.path == str(path) or r.file == path.name and
+                                         r.package == path.parent.name)] + [rec]
+            if not rec.valid:
+                return rec.error or "the file could not be loaded"
+            self._plugins[rec.name] = rec
+        self._logger(f"Plugin loaded live: {rec.name} ({path.name})")
+        return ""
+
+    def unload(self, name: str) -> bool:
+        with self._lock:
+            rec = self._plugins.pop(name, None)
+            if rec is None:
+                return False
+            self._all_records = [r for r in self._all_records if r.name != name]
+            sys.modules.pop(f"{rec.package}.{Path(rec.file).stem}", None)
+        return True
 
     # -- called by ui.py's settings tab to render per-plugin config forms --
     def settings_schemas(self) -> list[dict]:
@@ -285,9 +338,33 @@ def _load_error(path: Path, plugins_dir: Path, exc: Exception) -> str:
     return f"Failed to load: {exc}"
 
 
+def _load_one(path: Path, package: str) -> PluginRecord:
+    """Import and validate one file. Never raises."""
+    try:
+        module_name = f"{package}.{path.stem}"
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError("could not build import spec")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
+        rec = _validate(module, path.name)
+    except Exception as e:
+        rec = PluginRecord(name=path.stem, file=path.name,
+                           error=_load_error(path, path.parent, e))
+        traceback.print_exc()
+    rec.path, rec.package = str(path), package
+    return rec
+
+
 def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
                       logger: Callable[[str], None] = print,
-                      notify: Callable[[str], None] | None = None) -> PluginRegistry:
+                      notify: Callable[[str], None] | None = None,
+                      extra_dirs: tuple = ()) -> PluginRegistry:
     """
     Scans plugins_dir for *.py files (skips files starting with '_', e.g. __init__.py,
     _template.py, and any shared-helper modules an author prefixes with '_').
@@ -295,52 +372,34 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
     file is skipped — they NEVER raise out of this function and never abort the scan
     of remaining files.
     """
-    plugins_dir.mkdir(parents=True, exist_ok=True)
     valid: dict[str, PluginRecord] = {}
     all_records: list[PluginRecord] = []
 
-    files = sorted(plugins_dir.glob("*.py"), key=lambda p: p.name)  # deterministic order
-    for path in files:
-        if path.name.startswith("_"):
-            continue
-        try:
-            module_name = f"plugins.{path.stem}"
-            spec = importlib.util.spec_from_file_location(module_name, path)
-            if spec is None or spec.loader is None:
-                raise ImportError("could not build import spec")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = module
-            try:
-                spec.loader.exec_module(module)
-            except Exception:
-                sys.modules.pop(module_name, None)
-                raise
-
-            rec = _validate(module, path.name)
-
+    for folder in (plugins_dir, *extra_dirs):
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        for path in sorted(folder.glob("*.py"), key=lambda p: p.name):  # deterministic order
+            if path.name.startswith("_"):
+                continue
+            rec = _load_one(path, folder.name)
             if rec.valid and rec.name in core_tool_names:
-                rec = PluginRecord(name=rec.name, file=path.name,
-                                    error=f"Name '{rec.name}' collides with a core tool — rejected.")
+                rec = PluginRecord(name=rec.name, file=path.name, path=str(path), package=folder.name,
+                                   error=f"Name '{rec.name}' collides with a core tool — rejected.")
             elif rec.valid and rec.name in valid:
                 other = valid[rec.name].file
-                rec = PluginRecord(name=rec.name, file=path.name,
-                                    error=f"Name '{rec.name}' already used by plugin '{other}' — rejected.")
-
-        except Exception as e:
-            rec = PluginRecord(name=path.stem, file=path.name,
-                                error=_load_error(path, plugins_dir, e))
-            traceback.print_exc()
-
-        all_records.append(rec)
-        if rec.valid:
-            valid[rec.name] = rec
-            logger(f"Plugin loaded: {rec.name} ({path.name})")
-        else:
-            logger(f"Plugin rejected: {path.name} — {rec.error}")
+                rec = PluginRecord(name=rec.name, file=path.name, path=str(path), package=folder.name,
+                                   error=f"Name '{rec.name}' already used by plugin '{other}' — rejected.")
+            all_records.append(rec)
+            if rec.valid:
+                valid[rec.name] = rec
+                logger(f"Plugin loaded: {rec.name} ({folder.name}/{path.name})")
+            else:
+                logger(f"Plugin rejected: {folder.name}/{path.name} — {rec.error}")
 
     notify = notify or (lambda _msg: None)
     registry = PluginRegistry(valid, logger, notify)
     registry._all_records = all_records
+    registry._core_names = set(core_tool_names)
     rejected = len(all_records) - len(valid)
     logger(f"Plugin discovery complete: {len(valid)} active, "
            f"{rejected} rejected, {len(all_records)} total.")

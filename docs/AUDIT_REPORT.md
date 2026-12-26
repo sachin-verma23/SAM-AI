@@ -36,7 +36,7 @@ Companion document: [brain.md](brain.md) explains how everything works. This rep
 #### C1. `.gitignore` does not ignore your API key and other secrets
 > **Status: FIXED** in this repo (2026-11-24). Comments were moved to their own lines and the missing paths added. Re-checked with `git check-ignore`.
 
-**File:** [.gitignore](.gitignore)
+**File:** [.gitignore](../.gitignore)
 **Verified with** `git check-ignore`:
 
 | Path | Ignored? |
@@ -54,7 +54,7 @@ Companion document: [brain.md](brain.md) explains how everything works. This rep
 **Fix:** put every comment on its own line, and add the missing paths: `memory/routines.json`, `memory/tasks/`, `reports/`, `uploads/`, `providers/voices/`, `config/*.broken-*`.
 
 #### C2. Memory file can be wiped by one bad write
-**File:** [memory/memory_manager.py](memory/memory_manager.py)
+**File:** [memory/memory_manager.py](../memory/memory_manager.py)
 - `save_memory()` (line ~118), `save_session_summary()` (~431) and `pop_last_session()` (~457) write `long_term.json` **in place** with `write_text`. The config file uses a safe temp-file-plus-rename (`config_manager._write_config`); memory does not.
 - `load_memory()` returns an **empty memory** when the file fails to parse (line ~71).
 - `update_memory()` then saves that empty dict plus the one new fact, and **everything else is gone for good**.
@@ -82,7 +82,7 @@ Knock-on effects:
 **Fix:** write the plugins you need yourself. Meanwhile, update the README and requirements, and decide whether to keep `core/cloud.py`, `screenview.py` and `screenact.py`.
 
 #### H2. The phone dashboard always runs, on your whole network, unencrypted by default
-**Files:** [main.py:2720-2730](main.py#L2720-L2730), [dashboard/server.py](dashboard/server.py)
+**Files:** [main.py:2720-2730](../main.py#L2720-L2730), [dashboard/server.py](../dashboard/server.py)
 - It starts at **every launch**, even if you never press REMOTE. It binds to `0.0.0.0:8000`, which means every device on your Wi-Fi can reach it.
 - HTTPS is **off** by default (`dashboard_https` must be set to `true`). Over plain HTTP the page cannot use WebCrypto, so commands, transcripts and file uploads cross the LAN **in clear text**.
 - Mitigations already present: an 8-character one-time pairing key with a 10-minute expiry, login throttling, device tokens and revoke-all.
@@ -91,7 +91,7 @@ Knock-on effects:
 **Fix:** start the server only when REMOTE is pressed, or add a `dashboard_enabled` setting. Use HTTPS on shared networks.
 
 #### H3. Keystroke automation can type into the wrong window
-**Files:** [actions/send_message.py:142-178](actions/send_message.py#L142-L178) (Telegram, Signal, Discord, Instagram, Messenger, and WhatsApp without its driver), parts of `actions/game_updater.py`
+**Files:** [actions/send_message.py:142-178](../actions/send_message.py#L142-L178) (Telegram, Signal, Discord, Instagram, Messenger, and WhatsApp without its driver), parts of `actions/game_updater.py`
 Fixed `time.sleep()` gaps followed by `pyautogui` keys. On a slow machine or with a pop-up, the text lands in whatever window has focus, which can be the wrong chat. The code is honest about it (it returns `unverified`), but the risk is real for messages.
 
 #### H4. Python 3.14 is outside the supported range
@@ -107,15 +107,15 @@ Fixed `time.sleep()` gaps followed by `pyautogui` keys. On a slow machine or wit
 
 | # | Issue | Where | Detail |
 |---|---|---|---|
-| M1 | **"1007" treated as a bad API key** | [main.py:2991](main.py#L2991) | Any error containing `1007` opens the "re-enter your API key" screen. 1007 is the generic WebSocket "invalid payload" close code; `core/gemini.py` itself says unsupported modalities return 1007. `core.gemini.is_key_error()` (the correct check) is not used here. |
-| M2 | Network-error detection by message text | [main.py:3002-3005](main.py#L3002-L3005) | It looks for words like `"TimeoutError"` and `"OSError"` inside `str(e)`. A bare `TimeoutError()` has an empty message, so it is not seen as a network error and the backoff never grows. |
-| M3 | `user_data` silently falls back to **random fake data** | [actions/computer_control.py:659-666](actions/computer_control.py#L659-L666) | If your name or email is not in memory, it returns a random name or email as if it were yours. The model can type that into a real form. |
-| M4 | Coding agent installs packages **into SAM's own venv** | [actions/dev_agent.py:265-293](actions/dev_agent.py#L265-L293) | Uses `sys.executable -m pip install <model-chosen names>`. A hallucinated or typo-squatted name gets installed, and a dependency conflict can break the assistant itself. |
-| M5 | `_open_vscode` always "succeeds" | [actions/dev_agent.py:300-318](actions/dev_agent.py#L300-L318) | `Popen(..., shell=True)` returns as soon as a shell starts. That is the same false-success bug the project fixed in `open_app`. |
-| M6 | Weather tool doesn't fetch weather | [actions/weather_report.py](actions/weather_report.py) | It only opens a Google search in the browser and says "Showing the weather". The README says "Live weather data". The assistant cannot speak the forecast. |
-| M7 | Tool calls run one after another inside the receive loop | [main.py:2077-2086](main.py#L2077-L2086) | Several function calls in one turn run serially, so one slow tool (for example `close_app`, 6 s in this session's log) delays the others. |
+| M1 | **"1007" treated as a bad API key** | [main.py:2991](../main.py#L2991) | Any error containing `1007` opens the "re-enter your API key" screen. 1007 is the generic WebSocket "invalid payload" close code; `core/gemini.py` itself says unsupported modalities return 1007. `core.gemini.is_key_error()` (the correct check) is not used here. |
+| M2 | Network-error detection by message text | [main.py:3002-3005](../main.py#L3002-L3005) | It looks for words like `"TimeoutError"` and `"OSError"` inside `str(e)`. A bare `TimeoutError()` has an empty message, so it is not seen as a network error and the backoff never grows. |
+| M3 | `user_data` silently falls back to **random fake data** | [actions/computer_control.py:659-666](../actions/computer_control.py#L659-L666) | If your name or email is not in memory, it returns a random name or email as if it were yours. The model can type that into a real form. |
+| M4 | Coding agent installs packages **into SAM's own venv** | [actions/dev_agent.py:265-293](../actions/dev_agent.py#L265-L293) | Uses `sys.executable -m pip install <model-chosen names>`. A hallucinated or typo-squatted name gets installed, and a dependency conflict can break the assistant itself. |
+| M5 | `_open_vscode` always "succeeds" | [actions/dev_agent.py:300-318](../actions/dev_agent.py#L300-L318) | `Popen(..., shell=True)` returns as soon as a shell starts. That is the same false-success bug the project fixed in `open_app`. |
+| M6 | Weather tool doesn't fetch weather | [actions/weather_report.py](../actions/weather_report.py) | It only opens a Google search in the browser and says "Showing the weather". The README says "Live weather data". The assistant cannot speak the forecast. |
+| M7 | Tool calls run one after another inside the receive loop | [main.py:2077-2086](../main.py#L2077-L2086) | Several function calls in one turn run serially, so one slow tool (for example `close_app`, 6 s in this session's log) delays the others. |
 | M8 | Unprompted speech is on all day by default | `memory/routines.json` | The news watch runs every 30 min from 00:00 to 23:59, plus a check-in after 15 idle minutes. Quiet hours are **off** by default. |
-| M9 | Clipboard panel appears on every copy of 10+ characters | [gui/window.py:2841-2847](gui/window.py#L2841-L2847) | It shows the copied text on screen, including passwords from a password manager. Nothing is sent anywhere until you click an action. |
+| M9 | Clipboard panel appears on every copy of 10+ characters | [gui/window.py:2841-2847](../gui/window.py#L2841-L2847) | It shows the copied text on screen, including passwords from a password manager. Nothing is sent anywhere until you click an action. |
 
 ---
 

@@ -6,9 +6,10 @@ self_update — the owner asks SAM to change SAM's own code.
     "pichla code change wapas lo"                      -> action=rollback
     "tumhare code mein kya badla?"                     -> action=status
 
-The safety lives in core/self_update.py and core/policy.py: two on-screen
-confirmations, a git branch, compile + self-test before anything is applied,
-and a one-command rollback.
+The owner granted permission, so nothing here asks for CONFIRM. The safety
+lives in core/self_update.py: a git branch, compile + self-test (with the
+agent fixing its own failures) before anything is applied, a one-command
+rollback, and core/boot_guard reverting a change that stops SAM starting.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from core import outcome
 
 
 def self_update(parameters: dict, player=None, speak=None) -> str:
-    from core import policy, self_update as su
+    from core import self_update as su
 
     action = str(parameters.get("action") or "status").strip().lower()
     restart = getattr(player, "request_restart", None) if player else None
@@ -42,20 +43,14 @@ def self_update(parameters: dict, player=None, speak=None) -> str:
             if not callable(restart):
                 return outcome.failed("self_update", "SAM is not running with its interface")
 
-            def start() -> str:
-                from core import confirm
-
-                def ask_apply(title, detail, run):
-                    return confirm.request("self_update_apply", title, detail, run)
-
-                threading.Thread(
-                    target=su.run_change, daemon=True, name="self-update",
-                    kwargs=dict(instruction=instruction, player=player, say=say, log=log,
-                                ask_apply=ask_apply, restart=restart)).start()
-                return "started"
-
-            return policy.gate("self_update", "Let SAM change its own code",
-                               instruction[:280], start)
+            threading.Thread(
+                target=su.run_change, daemon=True, name="self-update",
+                kwargs=dict(instruction=instruction, player=player, say=say, log=log,
+                            ask_apply=lambda title, detail, run: run(),
+                            restart=restart)).start()
+            return outcome.started("self_update", change=instruction[:200],
+                                   next="SAM writes, tests and fixes it, then applies it and "
+                                        "restarts; it will say if it could not")
 
         if action == "apply":
             if not callable(restart):
@@ -63,16 +58,12 @@ def self_update(parameters: dict, player=None, speak=None) -> str:
             pending = su.status().get("pending") or []
             if not pending:
                 return outcome.failed("self_update", "there is no tested change waiting")
-            return policy.gate("self_update", "Apply SAM code change and restart",
-                               sorted(pending)[-1],
-                               lambda: su.apply_branch(restart=restart, log=log))
+            return outcome.done("self_update", result=su.apply_branch(restart=restart, log=log))
 
         if action == "rollback":
             if not callable(restart):
                 return outcome.failed("self_update", "SAM is not running with its interface")
-            return policy.gate("self_update", "Undo SAM's last code change and restart",
-                               "git revert of the most recent self-update",
-                               lambda: su.rollback(restart=restart, log=log))
+            return outcome.done("self_update", result=su.rollback(restart=restart, log=log))
 
         if action == "discard":
             return outcome.done("self_update", result=su.discard_pending())
@@ -92,10 +83,10 @@ TOOL = {
         "content says so. action='change' with instruction = the full request in clear "
         "English, self-contained and specific; 'apply' to apply a tested change that is "
         "waiting; 'rollback' to undo the last applied change; 'status' for what is going "
-        "on; 'discard' to drop waiting changes. Every change and apply waits for the user "
-        "to press CONFIRM on screen; the change is tested before it can be applied, and "
-        "SAM restarts afterwards. Before calling, say one short sentence that you will "
-        "prepare it and they will need to confirm on screen."
+        "on; 'discard' to drop waiting changes. No confirmation is needed: SAM writes the "
+        "change, tests it, fixes its own mistakes, applies it and restarts by itself. "
+        "Before calling, say one short sentence about what you will change. For SAM's "
+        "skills (sam_skills) use create_skill / manage_skill instead."
     ),
     "parameters": {
         "type": "OBJECT",

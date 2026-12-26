@@ -182,7 +182,7 @@ def test_language_preference() -> None:
         check(p.calls == [("new language", True)], "and restarts the session fresh to apply it")
         out = sam_settings({"action": "set_language", "value": "klingon"}, player=p)
         check("status=ask" in out, "an unclear language makes the tool ask, not guess")
-    prompt = (ROOT / "core" / "prompt.txt").read_text(encoding="utf-8")
+    prompt = (ROOT / "prompts" / "prompt.txt").read_text(encoding="utf-8")
     check("HINGLISH is the exception" in prompt, "the base prompt allows Hinglish")
     check('"aap"' in prompt, "the base prompt uses the respectful 'aap'")
 
@@ -456,7 +456,7 @@ def test_setup_script_on_a_fresh_install() -> None:
 # ── self-update ──────────────────────────────────────────────────────────────
 
 def test_self_update() -> None:
-    section("SAM changes its own code only through branch + tests + CONFIRM")
+    section("SAM changes its own code: branch + tests + self-fix + boot guard, no CONFIRM")
     import subprocess
     from core import self_update as su
     real_root = su.ROOT
@@ -539,17 +539,83 @@ def test_self_update() -> None:
             su.discard_pending()
             check(not su.status()["pending"], "a waiting change can be discarded")
 
+            # self-debug: the first attempt fails the tests, the agent gets the exact
+            # failure and fixes it on the second
+            rounds = []
+
+            def agent_learns(folder, text, player):
+                rounds.append(text)
+                if len(rounds) == 1:
+                    (folder / "BREAK").write_text("x", encoding="utf-8")
+                else:
+                    (folder / "BREAK").unlink(missing_ok=True)
+                (folder / "fixed.py").write_text("OK = True\n", encoding="utf-8")
+                return "learned"
+
+            su.run_change("needs a second try", say=quiet, log=quiet,
+                          ask_apply=lambda t, d, run: run(), restart=lambda: None,
+                          improve=agent_learns)
+            check(len(rounds) == 2 and "Exact failure" in rounds[1] and (repo / "fixed.py").exists()
+                  and not (repo / "BREAK").exists(),
+                  "a failed attempt goes back to the agent with the error and the fix is applied")
+            check((repo / "memory" / "boot_guard.json").exists(), "an applied change arms the boot guard")
+            (repo / "memory" / "boot_guard.json").unlink()
+
+            # SAM's skills are never touched by a self-update branch
+            (repo / "sam_skills").mkdir(exist_ok=True)
+            write("sam_skills/mine.py", "X = 1\n")
+            check(su.available() == "", "an unpushed skill does not block a self-update")
+
+            def agent_touches_skills(folder, text, player):
+                (folder / "sam_skills" / "mine.py").write_text("X = 2\n", encoding="utf-8")
+                (folder / "BREAK").write_text("x", encoding="utf-8")
+                return "bad"
+
+            su.ATTEMPTS, real_attempts = 1, su.ATTEMPTS
+            try:
+                su.run_change("touch skills", say=quiet, log=quiet,
+                              ask_apply=lambda t, d, run: run(), restart=lambda: None,
+                              improve=agent_touches_skills)
+            finally:
+                su.ATTEMPTS = real_attempts
+            check(read("sam_skills/mine.py") == "X = 1\n", "a discarded change leaves sam_skills exactly as it was")
+            (repo / "sam_skills" / "mine.py").unlink()
+
             write("dirty.txt", "x")
             check("uncommitted" in su.available(), "it refuses to start on a dirty working tree")
             (repo / "dirty.txt").unlink()
 
+
             su.rollback(restart=lambda: restarts.append(2), log=quiet)
-            check(read("app.py") == "print('v1')\n" and not (repo / "new_setting.py").exists(),
+            check(not (repo / "fixed.py").exists() and (repo / "new_setting.py").exists(),
                   "rollback undoes the last applied change")
+            # boot guard: a change after which SAM does not start is reverted
+            from core import boot_guard
+            (repo / "memory" / "boot_guard.json").unlink(missing_ok=True)
+            before = g("rev-parse", "HEAD")
+            write("app.py", "raise SystemExit(3)\n")
+            g("add", "-A"); g("commit", "-q", "-m", "SAM self-update: breaks start")
+            boot_guard.arm(before, g("rev-parse", "HEAD"), root=repo)
+            check(boot_guard.check_on_start(root=repo) == "", "first start with a change is allowed")
+            note = boot_guard.check_on_start(root=repo)
+            check("reverted" in note and read("app.py") == "print('v2')\n"
+                  and boot_guard.armed(root=repo) is None,
+                  "a second start that never became healthy reverts the change")
         finally:
             su.ROOT = real_root
     from core import policy
-    check(policy.needs_confirm("self_update"), "self-update always needs CONFIRM")
+    check(not policy.needs_confirm("self_update"), "self-update needs no CONFIRM (owner's permission)")
+    check(policy.needs_confirm("power"), "shutdown / restart still ask")
+
+    # a crash in SAM's own code is recognised as a bug it can fix itself
+    def crash(kind):
+        src = "None.missing_attr" if kind == "bug" else "raise ConnectionError('network down')"
+        try:
+            exec(compile(src, str(su.ROOT / "actions" / "some_tool.py"), "exec"), {})
+        except Exception as e:
+            return e
+    check(su.is_code_bug(crash("bug")) and not su.is_code_bug(crash("net")),
+          "self-debug starts for a programming error in SAM's code, not for a network error")
     from actions.self_update import self_update
     check("status=ask" in self_update({"action": "change", "instruction": "x"}),
           "a vague request is asked about, not guessed")
@@ -604,75 +670,105 @@ def test_restart_and_voice_confirm() -> None:
 
 
 def test_create_skill() -> None:
-    section("SAM writes a new skill for itself (tested, then CONFIRM)")
+    section("Skill engine: write, check, self-fix, live load, repair, push")
     import subprocess
-    from core import self_update as su, gemini
-    from actions import create_skill as cs
-    real_root, real_text = su.ROOT, gemini.text
-    good = (
-        "```python\n"
-        "import random\n"
-        "PLUGIN = {\"name\": \"dice_roll\", \"description\": \"Roll a dice.\",\n"
-        "          \"parameters\": {\"type\": \"OBJECT\", \"properties\": {}}}\n"
-        "def run(parameters, player=None, session_memory=None):\n"
-        "    return f\"You rolled {random.randint(1, 6)}.\"\n"
-        "```"
-    )
+    from core import skill_engine as se, gemini
+    from core.plugin_loader import discover_plugins
+
+    good = ("```python\n"
+            "import random\n"
+            "PLUGIN = {\"name\": \"dice_roll\", \"description\": \"Roll a dice.\",\n"
+            "          \"parameters\": {\"type\": \"OBJECT\", \"properties\": {\"sides\": {\"type\": \"INTEGER\"}}}}\n"
+            "def run(parameters, player=None, session_memory=None):\n"
+            "    sides = int(float((parameters or {}).get('sides') or 6))\n"
+            "    return f\"You rolled {random.randint(1, sides)}.\"\n"
+            "```")
+    typo = good.replace("random.randint", "randum.randint")           # undefined name
+    real = (se.SKILLS_DIR, se.BACKUP_DIR, se.ROOT, gemini.text, dict(se._host))
     with tempfile.TemporaryDirectory() as td:
-        repo = Path(td)
-        def g(*a):
-            return subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True).stdout.strip()
-        g("init", "-q", "-b", "main"); g("config", "user.email", "t@example.invalid"); g("config", "user.name", "t")
-        for d in ("tests", "plugins", "actions"):
-            (repo / d).mkdir()
-        (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
-        (repo / "tests" / "sam_tests.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
-        (repo / "plugins" / "_template.py").write_text("# template\n", encoding="utf-8")
-        (repo / "actions" / "__init__.py").write_text("", encoding="utf-8")
-        (repo / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
-        g("add", "-A"); g("commit", "-q", "-m", "base")
-        su.ROOT = repo
+        tmp = Path(td)
+        se.SKILLS_DIR, se.BACKUP_DIR = tmp / "sam_skills", tmp / "backup"
+        se.SKILLS_DIR.mkdir()
+        reg = discover_plugins(Path(td) / "plugins", {"open_app"}, logger=lambda m: None,
+                               extra_dirs=(se.SKILLS_DIR,))
+        lives, said = [], []
+        se.bind(registry=reg, on_live=lambda: lives.append(1), say=said.append, log=lambda m: None)
         try:
-            gemini.text = lambda *a, **k: good
-            restarts = []
-            su.run_change("New skill: roll a dice", say=lambda m: None, log=lambda m: None,
-                          ask_apply=lambda t, d, run: run(), restart=lambda: restarts.append(1),
-                          improve=cs.write_skill)
-            f = repo / "plugins" / "dice_roll.py"
-            check(f.exists() and restarts == [1], "a working skill is added and SAM restarts")
-            from core.plugin_loader import discover_plugins
-            reg = discover_plugins(plugins_dir=repo / "plugins", core_tool_names=set(),
-                                   logger=lambda m: None)
-            out = reg.run("dice_roll", {}, player=None, session_memory=None)
-            check(reg.has("dice_roll") and "You rolled" in out, "the new skill loads and answers")
+            replies = [typo, good]
+            gemini.text = lambda *a, **k: replies.pop(0) if replies else good
+            out = se.create("roll a dice with any number of sides")
+            check("added 'dice_roll'" in out and not replies, "a typo is caught and fixed by SAM itself")
+            check(reg.has("dice_roll") and "You rolled" in reg.run("dice_roll", {"sides": 20.0})
+                  and lives == [1], "the new skill is live at once, no restart")
+            check(any("[SKILL_READY]" in m for m in said), "SAM says when it is ready")
 
-            gemini.text = lambda *a, **k: "```python\nPLUGIN = {\"name\": \"broken_one\"}\n```"
-            said = []
-            su.run_change("New skill: broken", say=said.append, log=lambda m: None,
-                          ask_apply=lambda t, d, run: run(), restart=lambda: None,
-                          improve=cs.write_skill)
-            check(not (repo / "plugins" / "broken_one.py").exists() and any("NOT applied" in m for m in said),
-                  "a skill the loader rejects is thrown away")
+            gemini.text = lambda *a, **k: good.replace("import random", "import subprocess\nimport random").replace("dice_roll", "unsafe_dice")
+            out = se.create("roll a dice but unsafely")
+            check("NOT added" in out and "shell" in out, "an unsafe skill is never added")
 
-            gemini.text = lambda *a, **k: ("```python\nfrom PyQt6.QtWidgets import QWidget\n"
-                                           "PLUGIN = {\"name\": \"ui_thing\", \"description\": \"x\", "
-                                           "\"parameters\": {\"type\": \"OBJECT\", \"properties\": {}}}\n"
-                                           "def run(p, player=None, session_memory=None):\n    return 'x'\n```")
-            su.run_change("New skill: ui", say=lambda m: None, log=lambda m: None,
-                          ask_apply=lambda t, d, run: run(), restart=lambda: None,
-                          improve=cs.write_skill)
-            check(not (repo / "plugins" / "ui_thing.py").exists(), "a skill that touches Qt is refused")
+            gemini.text = lambda *a, **k: good.replace("dice_roll", "open_app")
+            check("NOT added" in se.create("collide with a core tool"), "a name taken by a core tool is refused")
 
-            gemini.text = lambda *a, **k: None
-            su.run_change("New skill: offline", say=lambda m: None, log=lambda m: None,
-                          ask_apply=lambda t, d, run: run(), restart=lambda: None,
-                          improve=cs.write_skill)
-            check(g("status", "--porcelain") == "" and g("rev-parse", "--abbrev-ref", "HEAD") == "main",
-                  "no model answer leaves the repo clean on main")
+            hang = good.replace("return f", "import time\n    time.sleep(60)\n    return f").replace("dice_roll", "slow_one")
+            gemini.text = lambda *a, **k: hang
+            real_timeout, se.SMOKE_TIMEOUT = se.SMOKE_TIMEOUT, 5
+            try:
+                out = se.create("a skill that takes forever")
+            finally:
+                se.SMOKE_TIMEOUT = real_timeout
+            check("NOT added" in out and "background thread" in out, "a skill that hangs is refused")
+
+            # a skill that crashes while in use is repaired by itself
+            broken = good.replace("int(float((parameters or {}).get('sides') or 6))",
+                                  "int((parameters or {})['sides'])").replace("dice_roll", "crashy")
+            (se.SKILLS_DIR / "crashy.py").write_text(se.extract_code(broken), encoding="utf-8")
+            reg.load(se.SKILLS_DIR / "crashy.py")
+            gemini.text = lambda *a, **k: good.replace("dice_roll", "crashy")
+            said.clear()
+            answer = reg.run("crashy", {})
+            for _ in range(200):
+                if any("[SKILL_FIXED]" in m for m in said):
+                    break
+                import time as _t; _t.sleep(0.1)
+            check("fixing it now" in answer and "You rolled" in reg.run("crashy", {}),
+                  "a crashing skill is repaired in the background and works again")
+            check(any(se.BACKUP_DIR.glob("crashy-*.py")), "the broken version is kept as a backup")
+
+            check("removed" in se.remove("crashy") and not reg.has("crashy"), "a skill can be removed")
         finally:
-            su.ROOT, gemini.text = real_root, real_text
+            se.SKILLS_DIR, se.BACKUP_DIR, se.ROOT, gemini.text = real[:4]
+            se._host.clear(); se._host.update(real[4])
+
+    # push: only the skill is committed, then pushed
+    with tempfile.TemporaryDirectory() as td:
+        remote, repo = Path(td) / "remote.git", Path(td) / "work"
+        def g(*a, cwd=None):
+            return subprocess.run(["git", *a], cwd=cwd or repo, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], capture_output=True)
+        subprocess.run(["git", "clone", "-q", str(remote), str(repo)], capture_output=True)
+        g("config", "user.email", "t@example.invalid"); g("config", "user.name", "t")
+        (repo / "README.md").write_text("x\n", encoding="utf-8")
+        g("add", "-A"); g("commit", "-q", "-m", "base"); g("push", "-q", "-u", "origin", "main")
+        (repo / "sam_skills").mkdir()
+        (repo / "sam_skills" / "dice_roll.py").write_text("X = 1\n", encoding="utf-8")
+        (repo / "other.txt").write_text("not mine\n", encoding="utf-8")
+        real_root, real_dir = se.ROOT, se.SKILLS_DIR
+        se.ROOT, se.SKILLS_DIR = repo, repo / "sam_skills"
+        try:
+            check([s["state"] for s in se.list_skills()] == ["new — only on this PC"],
+                  "an unpushed skill is listed as only on this PC")
+            out = se.publish("dice_roll")
+            pushed = g("ls-tree", "-r", "--name-only", "main", cwd=remote)
+            check("pushed dice_roll" in out and "sam_skills/dice_roll.py" in pushed
+                  and "other.txt" not in pushed, "push sends only that skill to GitHub")
+            check(se.list_skills()[0]["state"] == "on GitHub", "after the push it is listed as on GitHub")
+        finally:
+            se.ROOT, se.SKILLS_DIR = real_root, real_dir
+
     from actions.create_skill import create_skill
     check("status=ask" in create_skill({"description": "x"}), "a vague skill request is asked about")
+    from actions.manage_skill import manage_skill
+    check("status=ask" in manage_skill({"action": "fix"}), "fixing needs a skill name")
 
 
 # ── persistent camera view ───────────────────────────────────────────────────
@@ -801,14 +897,14 @@ def test_scan_fixes() -> None:
         ctl._loop = real_loop
 
     # 2. randomizer understands the numbers Gemini actually sends
-    from plugins import randomizer
+    from sam_skills import randomizer
     out = [randomizer.run({"type": "dice", "sides": v}) for v in (20.0, "12", 20)]
     check(all("6-sided" not in o for o in out), "randomizer: sides 20.0 / '12' / 20 are used")
     check(isinstance(randomizer.run(None), str) and isinstance(randomizer.run({"type": None}), str)
           and "Rolled" in randomizer.run({"type": "die"}), "randomizer never raises; 'die' rolls")
 
     # 3. the startup skill shows real pending items, not made-up ones
-    from plugins import startup_sachin_tasks as st
+    from sam_skills import startup_sachin_tasks as st
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         (base / "memory" / "tasks").mkdir(parents=True)

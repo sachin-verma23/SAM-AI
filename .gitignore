@@ -29,6 +29,8 @@ memory/routines.json
 memory/tasks/
 memory/history/
 memory/*.broken-*
+memory/boot_guard.json
+memory/boot_guard.log
 config/*.broken-*
 reports/
 uploads/

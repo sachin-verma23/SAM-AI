@@ -48,7 +48,7 @@ SAM is SAM customised for **Sachin Verma**. Everything below is new or changed; 
 | `core/connectivity.py` | Cached TCP probe of Gemini's host (no key, no quota). `is_online()`, `stable_online()` (2 good probes), `force()` for tests |
 | `core/policy.py` | Which actions need the on-screen CONFIRM; `gate()` for tools, `approve_and_wait()` for background jobs |
 | `core/offline_tools.py` | The short, curated tool list the local model gets (same tool names, short schemas) |
-| `core/prompt_local.txt` | The short offline system prompt, with tool-call examples |
+| `prompts/prompt_local.txt` | The short offline system prompt, with tool-call examples |
 | `core/wake_sam.py` | Offline "Hey Sam" through Vosk with a grammar and word confidence |
 | `core/gestures.py` | Webcam hand-gesture control (MediaPipe GestureRecognizer + swipe detection) |
 | `memory/history.py` | Every conversation turn, one JSONL file per day in `memory/history/`, keyword search |
@@ -85,7 +85,7 @@ Measured on this laptop (i5-8250U, 8 GB, no GPU):
 - llama3.2's chat template re-inserts native tool definitions into **every** user turn, so native tools cost ~100 s per reply.
 
 So offline SAM uses:
-1. `core/prompt_local.txt` (~1.4k chars) instead of the full prompt (~15k).
+1. `prompts/prompt_local.txt` (~1.4k chars) instead of the full prompt (~15k).
 2. `core/offline_tools.py`: 13 short tools in **prompt format** (`"tool_format": "prompt"` on the Ollama provider). They live in the system prompt, which Ollama caches.
 3. **Warm-up**: when the local engine starts, `PipelineEngine._warm_llm()` makes the model read the system prompt once (45–70 s, in the background).
 4. Replies that start with `{` are **held** until complete. If they are a tool call, nothing is spoken, including any "done" the model adds after the JSON.
@@ -119,10 +119,10 @@ The webcam view (after "camera se dekho", `screen_process` angle=camera) stays o
 ✋ open palm = play/pause · ✊ fist = mute/unmute · 👍 / 👎 = volume ±10 (repeats while held) · ✌️ = next track · ☝️ = previous track · 🤟 = wake SAM · swipe ← / → = back / forward. A pose must be held ~0.5 s and then rests 1.5 s.
 
 ### Self-update (SAM changes its own code)
-Say what you want added or changed ("apne andar ek nayi setting banao jo …"). SAM puts **CONFIRM #1** on screen; after it, the coding agent edits SAM's folder on a new branch `sam-self/<time>`. Every changed file must compile and `python -m tests.sam_tests` must pass, otherwise everything is thrown away. If it passes, SAM tells you what changed and shows **CONFIRM #2**; pressing it applies the change and restarts SAM. CANCEL keeps it waiting ("apply kar do" later, or "discard"). "Pichla code change wapas lo" reverts the last applied change and restarts. Requirements: online (uses the Gemini coding model), and no uncommitted edits in the folder. The `self_update` policy category can never be switched off.
+Say what you want added or changed ("apne code mein … badlo"). **No CONFIRM** (the owner's standing permission, 2026-12-26): the coding agent edits SAM's folder on a new branch `sam-self/<time>`; every changed file must compile and `python -m tests.sam_tests` must pass. A failed check goes **back to the agent with the exact error** and it fixes its own work (up to 3 rounds, `ATTEMPTS`); if it still fails everything is thrown away and SAM says why. A passing change is applied at once and SAM restarts. **Self-debug:** when one of SAM's own tools crashes with a programming error raised in SAM's files (`is_code_bug`), `self_update.auto_fix` starts this same flow with the traceback (max once per tool per 6 h, 3 per day). **Boot guard** (`core/boot_guard.py`): an applied change arms `memory/boot_guard.json`; the restart runs `python -m core.boot_guard`, which reverts the change and starts SAM again if it dies within 90 s; a manual start after a failed one reverts it too; one healthy minute clears the guard. `sam_skills/` and the guard files are never part of a self-update. "Pichla code change wapas lo" reverts the last one. Requires internet and no uncommitted edits outside `sam_skills/`.
 
 ### New skills by voice (`create_skill`)
-"Apne andar ek nayi skill banao jo …" → `actions/create_skill.py` asks the Gemini SMART model to write one file `plugins/<name>.py` (`PLUGIN` + `run()`, no PyQt, must load in the plugin loader), then runs it through the same self-update flow (branch, compile, the safety scan, `tests.sam_tests`, restart). Skill work is pre-authorised by the **primary skill** `skills/skill-creation.primary.md` (loaded first in the system prompt by `main._load_primary_skill`): SAM says the plan (what / why / how) before it starts, builds it in one model call, tests that it is safe, and then either adds it and restarts or says why it was not added. There is no CONFIRM button on this path. Skills SAM has written so far: `randomizer`, `sleep_mode`, `startup_sachin_tasks`. Note: `sleep_mode` uses `ctypes`, which the newer safety scan would refuse — it predates the scan and stays. A broken skill is fixed the same way ("sleep_mode skill theek karo") or removed with "pichla code change wapas lo".
+"Ek nayi skill banao jo …" → `create_skill` → `core/skill_engine.create`: **one** Gemini SMART call writes `sam_skills/<name>.py` (rules + template + names already taken), then checks run cheapest-first: compile → no Qt / nothing destructive (`_FORBIDDEN`) → pyflakes (undefined names) → a real run in a child process (`core/skill_smoke.py`: mouse, keyboard, browser, `ctypes.windll` and Gemini stubbed) that also runs the skill's own `_self_test()` asserts. A failed check goes back to the model with the exact error (up to 3 rounds). The passing version is **loaded live** (`PluginRegistry.load`) and the conversation is rebuilt with context kept — **no restart, no CONFIRM, no git**; it works whether or not it is on GitHub. Measured: 5–6 s per skill. **Self-repair:** a skill that raises while in use is repaired in the background with the traceback and the parameters that broke it (`on_crash`, max 3/hour per skill); the old file goes to `.sam_backup/skills/`. **`manage_skill`:** `list` (and whether each is on GitHub), `fix` (name + problem), `push` (commits only that skill, or `all`, and pushes), `remove`. Skills SAM has written so far: `randomizer`, `sleep_mode`, `startup_sachin_tasks`. `sleep_mode` uses `ctypes` (from before the safety scan); a repair may keep what a skill already had, never add more.
 
 ### Restart, shutdown, voice confirm
 - "SAM restart karo" → `restart_sam` (CONFIRM via policy `restart_sam`) → saves context, `finish()`, starts a new `main.py`, ends the old process.
@@ -133,11 +133,11 @@ Say what you want added or changed ("apne andar ek nayi setting banao jo …"). 
 | Commit | What |
 |---|---|
 | `010115e` | `confirm_action` tool (voice confirm) |
-| `c75ac83` | `plugins/randomizer.py` |
+| `c75ac83` | `sam_skills/randomizer.py` |
 | `2966f98` | Gesture status fix: `GestureController.stop()` sets status `off` at once, clears a `_running` flag and joins the thread (≤1 s); `running()` needs both the flag and a live thread; `gesture_control off` also pushes `set_status(camera="off")` so the footer chip turns off immediately. |
-| `96f0f8d` | (by hand, not SAM) Primary skill `skills/skill-creation.primary.md`; `create_skill` no longer asks CONFIRM, a safety scan (`_FORBIDDEN`) is the gate. |
-| `4ce971f` | `plugins/startup_sachin_tasks.py` — first version had three made-up tasks and was never called at startup; fixed in the project scan (see [FIX_REPORT.md](FIX_REPORT.md)): it now shows real upcoming reminders and unfinished background tasks, and the Opening briefing routine runs it with news off. |
-| `643fa03` | `plugins/sleep_mode.py`: "go to sleep mode" → `user32.LockWorkStation()`, then shows "Sleep Mode — System locked." in the content panel. No CONFIRM (locking is harmless). |
+| `96f0f8d` | (by hand, not SAM) Primary skill `prompts/skill-creation.primary.md`; `create_skill` no longer asks CONFIRM, a safety scan (`_FORBIDDEN`) is the gate. |
+| `4ce971f` | `sam_skills/startup_sachin_tasks.py` — first version had three made-up tasks and was never called at startup; fixed in the project scan (see [FIX_REPORT.md](FIX_REPORT.md)): it now shows real upcoming reminders and unfinished background tasks, and the Opening briefing routine runs it with news off. |
+| `643fa03` | `sam_skills/sleep_mode.py`: "go to sleep mode" → `user32.LockWorkStation()`, then shows "Sleep Mode — System locked." in the content panel. No CONFIRM (locking is harmless). |
 
 ### Voice commands added
 - "ab se Hindi / English / Hinglish mein baat karo", "jo bhasha main bolun usi mein jawab do" → `sam_settings set_language`
@@ -146,7 +146,7 @@ Say what you want added or changed ("apne andar ek nayi setting banao jo …"). 
 - "kal humne kya baat ki thi?", "maine folder ka naam kya bataya tha?" → `conversation_history`
 - "gestures on / off karo", "kaun se gestures hain?" → `gesture_control`
 - "apne code mein … jodo / badlo", "apply kar do", "pichla code change wapas lo" → `self_update`
-- "nayi skill banao jo …" → `create_skill` · "SAM restart karo" → `restart_sam` · "go to sleep mode" → `sleep_mode`
+- "nayi skill banao jo …" → `create_skill` · "meri skills dikhao / X skill theek karo / X skill push karo / X skill hata do" → `manage_skill` · "SAM restart karo" → `restart_sam` · "go to sleep mode" → `sleep_mode`
 
 ---
 
@@ -255,7 +255,8 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | File | Purpose |
 |---|---|
 | `gemini.py` | **The only place one-shot model calls should go.** Model ladders, timeouts, cooldowns, Live-as-text trick, provider fallback, JSON parsing. |
-| `prompt.txt` | System prompt template with `{assistant_name}`, `{platform}`, `{capabilities}`, `{limits}` tokens. |
+| `skill_engine.py`, `skill_smoke.py` | SAM writes, checks (lint + sandboxed test run + `_self_test`), live-loads, repairs and pushes its own skills in `sam_skills/`. |
+| `self_update.py`, `boot_guard.py` | SAM changes its own core code (branch, tests, self-fix rounds, auto-fix on crash) and reverts a change that stops it starting. |
 | `action_loader.py` | Discovers `actions/*.py` `TOOL` dicts → `ActionRegistry` (validate, dispatch by signature, `strip_meta`). |
 | `plugin_loader.py` | Discovers `plugins/*.py` `PLUGIN` dicts → `PluginRegistry` (enable/disable, crash isolation, settings schemas). |
 | `outcome.py` | Result vocabulary: `done()`, `unverified()`, `failed()`, `started()`, `ask()`, `untrusted()` wrapper, `unwrap()`. |
@@ -304,7 +305,10 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `providers/` | Optional local or third-party engine (see §17). Never imported unless configured. |
 | `dashboard/` | Phone remote control: `server.py` (FastAPI) plus `static/app.html` and `login.html`. |
 | `agents/` | Background agent profiles: `general.md`, `researcher.md`. |
-| `plugins/` | Drop-in skills: `_template.py`, plus skills SAM wrote itself — `randomizer.py` (rolls a dice, optional number of sides), `sleep_mode.py` (locks Windows on "go to sleep mode"), `startup_sachin_tasks.py` (greeting + real pending reminders/tasks, run by the Opening briefing). |
+| `plugins/` | Hand-written drop-in plugins (`_template.py`). |
+| `sam_skills/` | Skills SAM wrote itself (`core/skill_engine.py`): `randomizer.py` (dice / coin), `sleep_mode.py` (locks Windows), `startup_sachin_tasks.py` (greeting + real pending reminders/tasks, run by the Opening briefing). Live without restart; on GitHub only after "push". |
+| `prompts/` | `prompt.txt` (system prompt template with `{assistant_name}`, `{platform}`, `{capabilities}`, `{limits}`), `prompt_local.txt` (offline), `skill-creation.primary.md` (primary skill, first in the prompt). |
+| `docs/` | This file, `AUDIT_REPORT.md`, `FIX_REPORT.md`, `ROADMAP.md`. |
 | `config/` | `__init__.py` (OS helpers), `sam.ico`, `api_keys.json` (your settings and key). |
 
 ---
@@ -409,7 +413,7 @@ Constants are in `main.py` lines 119-189 (`SEND_SAMPLE_RATE`, `RECEIVE_SAMPLE_RA
 
 1. Reads `assistant_name` and `user_name` from config.
 2. `load_memory()` → `format_memory_for_prompt()` (see §12).
-3. Loads `core/prompt.txt`. If that is missing, it uses a one-line fallback.
+3. Loads `prompts/prompt.txt`. If that is missing, it uses a one-line fallback.
 4. Assembles the system instruction in this order:
    ```
    [CURRENT DATE & TIME]  "Right now it is: Tuesday, November 24, 2026 — 04:30 PM"
@@ -781,7 +785,7 @@ The original MARK LVII README described ~22 plugins that **were never in the Git
 | Want to… | Do this |
 |---|---|
 | **Rename the assistant / change how it calls you** | UI: Customise panel. Or set `assistant_name` and `user_name` in the config (through the panel, not by hand). |
-| **Change its personality** | Edit `core/prompt.txt`, especially `[VOICE]`. Keep the `{tokens}`. Applies on the next connect. |
+| **Change its personality** | Edit `prompts/prompt.txt`, especially `[VOICE]`. Keep the `{tokens}`. Applies on the next connect. |
 | **Make it always speak Hindi or Hinglish** | Add a line under `[LANGUAGE]` in `prompt.txt`, for example "Always reply in Hinglish (Hindi in Latin script) unless asked otherwise." The current rule is "reply in the language of the latest message". Also save `identity/language`. |
 | **Change the voice** | Customise panel (Charon, Puck, Kore, Fenrir, Aoede). The list is `AVAILABLE_VOICES` in `memory/config_manager.py:147`. |
 | **Change colours** | Customise colour wheel, or the defaults in class `C` in `gui/theme.py`. |

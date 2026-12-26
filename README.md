@@ -52,9 +52,9 @@ Self-tests (no network or key needed):
 
 | File | What it covers |
 |---|---|
-| [brain.md](brain.md) | How the whole project works, every module and setting, and how to customise it |
-| [AUDIT_REPORT.md](AUDIT_REPORT.md) | Known problems, feature status, fix history |
-| [ROADMAP.md](ROADMAP.md) | SAM's development plan and progress |
+| [brain.md](docs/brain.md) | How the whole project works, every module and setting, and how to customise it |
+| [AUDIT_REPORT.md](docs/AUDIT_REPORT.md) | Known problems, feature status, fix history |
+| [ROADMAP.md](docs/ROADMAP.md) | SAM's development plan and progress |
 | [AGENTS.md](AGENTS.md) | Rules for anyone (or any AI) writing code here |
 
 ## Your data

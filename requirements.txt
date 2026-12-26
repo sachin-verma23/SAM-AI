@@ -19,6 +19,11 @@ google-genai>=2.8.0,<3
 # somebody else's transitive dependency works right up until they drop it.
 httpx>=0.27,<1
 
+# ── SAM writes its own skills ─────────────────────────────────────────────────
+# core/skill_engine.py lints every skill SAM writes before it goes live
+# (undefined names, broken imports), so a typo is caught before it is used.
+pyflakes>=3,<4
+
 # ── Web search & browser control ──────────────────────────────────────────────
 requests>=2.31,<3
 certifi>=2024.2.2            # HTTPS roots beside the system's (core/tls.py)

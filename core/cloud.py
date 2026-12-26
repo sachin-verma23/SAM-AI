@@ -22,7 +22,7 @@ ONE FILE, TWO SIDES
         python -m core.cloud                             (the service itself)
 
 WHAT THE CLOUD BODY IS
-    The same assistant — core/prompt.txt, the same name, the same memory — in a
+    The same assistant — prompts/prompt.txt, the same name, the same memory — in a
     body with no face, no microphone and no screen, awake all the time. It
     answers Telegram while the computer is off (plugins/telegram_remote.py,
     unchanged), runs long tasks in the background and reports while they run,
@@ -107,7 +107,7 @@ WORKSPACE = BASE_DIR / "workspace"
 MANIFEST = (
     "core/__init__.py", "core/cloud.py", "core/action_loader.py", "core/confirm.py",
     "core/gemini.py", "core/lazyimport.py", "core/outcome.py", "core/plugin_loader.py",
-    "core/prompt.txt", "core/undo.py",
+    "prompts/prompt.txt", "core/undo.py",
     # the engines both bodies run
     "core/tasks/__init__.py", "core/tasks/agents.py", "core/tasks/brain.py",
     "core/tasks/desktop.py", "core/tasks/engine.py", "core/tasks/research.py",
@@ -914,7 +914,7 @@ def build_system_prompt(decls: list) -> str:
     name = (cfg.get("assistant_name") or "SAM").strip() or "SAM"
     user = (cfg.get("user_name") or "").strip()
     try:
-        template = (BASE_DIR / "core" / "prompt.txt").read_text(encoding="utf-8")
+        template = (BASE_DIR / "prompts" / "prompt.txt").read_text(encoding="utf-8")
     except Exception:
         template = "{capabilities}\n\n{limits}"
     swapped, n = re.subn(r"\[SELF\].*?(?=^\[[A-Z][A-Z &/-]+\]\s*$)", _CLOUD_SELF, template,

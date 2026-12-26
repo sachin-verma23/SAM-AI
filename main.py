@@ -15,6 +15,16 @@ if _platform.system() == "Windows":
     _subprocess.Popen = _Popen
 
 
+# ── Boot guard: undo a self-made code change that stopped SAM starting ────────
+# Standard library only, before anything heavy is imported: if the change SAM
+# made to itself broke an import further down, this still runs (core/boot_guard).
+try:
+    from core import boot_guard as _boot_guard
+    _boot_note = _boot_guard.check_on_start()
+except Exception as _boot_err:
+    _boot_guard, _boot_note = None, f"boot guard unavailable: {_boot_err}"
+
+
 # ── Console must survive non-UTF-8 code pages ────────────────────────────────
 # Every status line in this file carries an emoji, and on a legacy Windows
 # console the active code page is the system one — cp1254 in Turkey, cp1251 in
@@ -109,13 +119,13 @@ def get_base_dir():
 
 BASE_DIR        = get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
-PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
-# SAM: the primary skill (skills/*.primary.md) is placed BEFORE the prompt, so the
+PROMPT_PATH     = BASE_DIR / "prompts" / "prompt.txt"
+# SAM: the primary skill (prompts/*.primary.md) is placed BEFORE the prompt, so the
 # rule that governs making new skills is the first thing the model reads.
-PRIMARY_SKILL_PATH = BASE_DIR / "skills" / "skill-creation.primary.md"
+PRIMARY_SKILL_PATH = BASE_DIR / "prompts" / "skill-creation.primary.md"
 # SAM: a much shorter prompt for the local engine. The full one (~15k chars plus
 # the capability list) took minutes to prefill on a 4-core laptop CPU.
-PROMPT_LOCAL_PATH = BASE_DIR / "core" / "prompt_local.txt"
+PROMPT_LOCAL_PATH = BASE_DIR / "prompts" / "prompt_local.txt"
 # The conversation's model. A NAME, not a decision: the ladder lives in
 # core/gemini.py and this is only whichever rung is currently in use, kept here
 # as a module attribute because plugins read it (chat_takeover asks main for it
@@ -409,7 +419,7 @@ def _gemini_usable() -> bool:
 
 
 def _load_local_prompt() -> str:
-    """core/prompt_local.txt without its '#' comment lines, or '' if missing."""
+    """prompts/prompt_local.txt without its '#' comment lines, or '' if missing."""
     try:
         text = PROMPT_LOCAL_PATH.read_text(encoding="utf-8")
     except Exception:
@@ -647,7 +657,7 @@ def _is_network_error(exc: BaseException) -> bool:
 _ONLINE_ONLY_TOOLS = {
     "web_search", "browser_control", "youtube_video", "flight_finder",
     "weather_report", "background_tasks", "game_updater", "manage_monitor",
-    "self_update", "dev_agent", "create_skill",
+    "self_update", "dev_agent", "create_skill", "manage_skill",
 }
 
 
@@ -805,6 +815,7 @@ class SamLive:
         _core_names = _inline_names | self._action_registry.names()
         self._plugin_registry = discover_plugins(
             plugins_dir=_base_dir / "plugins",
+            extra_dirs=(_base_dir / "sam_skills",),   # skills SAM wrote itself
             core_tool_names=_core_names,
             # Console gets the full boot transcript; the activity log gets only
             # what the user has to know about. Every plugin loading correctly is
@@ -813,6 +824,23 @@ class SamLive:
             notify=lambda msg: self.ui.write_log(f"SYS: {msg}"),
         )
         self.ui.get_plugins = self._plugin_registry.list_for_ui
+
+        # SAM's own skills (core/skill_engine): written, checked and repaired
+        # while running; a changed tool list rebuilds the conversation with its
+        # context kept, so a new skill is usable at once — no restart.
+        from core import skill_engine, self_update as _self_update
+        skill_engine.bind(
+            registry=self._plugin_registry,
+            on_live=lambda: self.request_reconnect(keep_context=True, reason="skills changed"),
+            say=self.plugin_say,
+            log=self.ui.write_log,
+        )
+        # Self-debug: a programming error inside one of SAM's own tools starts a
+        # tested self-update that fixes it (no permission needed, rate-limited).
+        self._action_registry.on_crash = lambda name, exc, tb: _self_update.auto_fix(
+            name, exc, tb, say=self.plugin_say, log=self.ui.write_log, restart=self.restart)
+        if _boot_note:
+            self.ui.write_log(f"SYS: {_boot_note}")
         self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # ⚙ settings tab
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
         self.ui.request_restart = self.restart  # self_update / restart_sam
@@ -1195,8 +1223,12 @@ class SamLive:
                 print(f"[SAM] restart wrap-up: {e!r}")
             try:
                 import subprocess
-                subprocess.Popen([sys.executable, str(BASE_DIR / "main.py")],
-                                 cwd=str(BASE_DIR))
+                # After a self-made code change the boot guard supervises the
+                # new process: if it dies on start the change is reverted.
+                guarded = _boot_guard is not None and _boot_guard.armed()
+                cmd = ([sys.executable, "-m", "core.boot_guard"] if guarded
+                       else [sys.executable, str(BASE_DIR / "main.py")])
+                subprocess.Popen(cmd, cwd=str(BASE_DIR))
             except Exception as e:
                 print(f"[SAM] could not start the new process: {e!r}")
                 return                       # stay alive rather than vanish
@@ -3472,6 +3504,9 @@ def _exit_process(code: int = 0) -> None:
 def main():
     ui = SamUI("face.png")
     holder: dict = {}
+    if _boot_guard is not None and _boot_guard.armed():
+        # Up for a minute with the window open: the self-made change is good.
+        threading.Timer(60.0, _boot_guard.healthy).start()
 
     def runner():
         ui.wait_for_api_key()
