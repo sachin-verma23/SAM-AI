@@ -191,7 +191,14 @@ def run_change(instruction: str, player=None,
             f"back as it was. Tell the user briefly, in their language.")
         return reason
 
-    task, summary, problem, files = instruction, "", "", []
+    # What SAM learnt from earlier problems goes to the agent first, so a fix
+    # is not made twice or undone (core/lessons, knowledge/lessons.json).
+    try:
+        from core import lessons as _lessons
+        known = _lessons.for_prompt(instruction)
+    except Exception:
+        _lessons, known = None, ""
+    task, summary, problem, files = (f"{instruction}\n\n{known}" if known else instruction), "", "", []
     for attempt in range(1, ATTEMPTS + 1):
         try:
             summary = improve(ROOT, task, player) or summary
@@ -208,7 +215,7 @@ def run_change(instruction: str, player=None,
         log(f"SYS: Self-update attempt {attempt} failed — {problem[:160]}")
         # Self-debug: the exact failure goes back to the agent, on top of its
         # own work, instead of starting over.
-        task = (f"{instruction}\n\nYour previous attempt does not pass the checks yet. "
+        task = (f"{instruction}\n\n{known}\nYour previous attempt does not pass the checks yet. "
                 f"Exact failure:\n{problem}\nFind the cause and fix it; keep what already works.")
     if problem:
         return discard(problem)
@@ -219,6 +226,12 @@ def run_change(instruction: str, player=None,
     git("checkout", "-q", base)
     _restore_skills(skills)
     _set(status="waiting for confirmation")
+    if _lessons is not None:           # remember what was fixed and how
+        try:
+            _lessons.add(instruction.splitlines()[0][:150], symptom=instruction[:400],
+                         fix=summary[:600], files=files, tags=["self-update"])
+        except Exception:
+            pass
     short = ", ".join(files[:6]) + (" …" if len(files) > 6 else "")
 
     def apply() -> str:

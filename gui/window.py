@@ -91,7 +91,7 @@ from PyQt6.QtWidgets import QGridLayout
 
 from gui.style import DISPLAY_CSS, btn_css, hud_font, px_font, scroll_css
 from gui.widgets import (ArcLogo, CommandFrame, DataRow, HeaderBar, HoloPanel, IconButton,
-                         PanelText, RingGauge, RoutineRow, Sparkline, StateChip, StatusStrip,
+                         NoiseMeter, PanelText, RingGauge, RoutineRow, Sparkline, StateChip, StatusStrip,
                          TaskRow)
 
 
@@ -113,6 +113,7 @@ class MainWindow(QMainWindow):
     _gesture_sig    = pyqtSignal()        # SAM: repaint the gesture button
     _status_sig     = pyqtSignal(dict)    # SAM: live status for the footer chips
     _app_cmd_sig    = pyqtSignal(str)     # SAM: show / minimize / quit (desktop ON-OFF icons)
+    _noise_sig      = pyqtSignal(dict)    # SAM: room noise for the header meter
     _state_sig      = pyqtSignal(str)
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _codejob_sig    = pyqtSignal(object)     # dev_agent job state — live coding panel
@@ -169,6 +170,7 @@ class MainWindow(QMainWindow):
         self.get_plugin_settings = None # callable: () -> list[dict] settings schemas, set by SamLive
         self.on_wake_toggle    = None   # callable: (enable: bool) -> str, set by SamLive
         self.on_wake_manual    = None   # callable: () -> None — manual sleep/wake
+        self.on_noise_clicked  = None   # callable: () -> None — noise meter clicked
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
@@ -414,6 +416,7 @@ class MainWindow(QMainWindow):
         self._gesture_sig.connect(self._refresh_gesture_btn)
         self._status_sig.connect(self._on_live_status)
         self._app_cmd_sig.connect(self._on_app_command)
+        self._noise_sig.connect(self._on_noise)
         self._state_sig.connect(self._apply_state)
         self._content_sig.connect(self._show_content)
         self._codejob_sig.connect(self._show_code_job)
@@ -1303,6 +1306,18 @@ class MainWindow(QMainWindow):
         self._ctrl_btn.setToolTip("Controls — the everyday switches")
         self._ctrl_btn.clicked.connect(self._toggle_controls)
         lay.addWidget(self._ctrl_btn)
+        # Wake SAM (or put it to sleep) with one click — the same as WAKE NOW in
+        # the controls drawer, and the way in when the room is too loud for
+        # "Hey Sam, wake up".
+        self._wake_hdr_btn = IconButton("power", 32)
+        self._wake_hdr_btn.setToolTip("Wake SAM up / put SAM to sleep")
+        self._wake_hdr_btn.clicked.connect(self._tap_wake_manual)
+        lay.addWidget(self._wake_hdr_btn)
+        # Room noise: is it the room, or is SAM not hearing a quiet room?
+        lay.addSpacing(6)
+        self._noise_meter = NoiseMeter()
+        self._noise_meter.clicked.connect(self._tap_noise_meter)
+        lay.addWidget(self._noise_meter)
         lay.addStretch()
 
         self._state_chip = StateChip()
@@ -2745,6 +2760,17 @@ class MainWindow(QMainWindow):
         self._log_sig.emit(f"SYS: {'Wake word ready.' if ok else 'Wake word setup failed: ' + msg}")
         self._refresh_wake_btns()
 
+    def _on_noise(self, info: dict):
+        if hasattr(self, "_noise_meter"):
+            self._noise_meter.set_info(info)
+
+    def _tap_noise_meter(self):
+        if self.on_noise_clicked:
+            try:
+                self.on_noise_clicked()
+            except Exception:
+                pass
+
     def _tap_wake_manual(self):
         if self.on_wake_manual:
             try:
@@ -3058,6 +3084,10 @@ class MainWindow(QMainWindow):
         self.hud.speaking = (state == "SPEAKING")
         if hasattr(self, "_state_chip"):
             self._state_chip.set_state(state)
+        if hasattr(self, "_wake_hdr_btn"):
+            asleep = state == "SLEEPING"
+            self._wake_hdr_btn.set_look(colour=None if asleep else "GREEN")
+            self._wake_hdr_btn.setToolTip("Wake SAM up" if asleep else "Put SAM to sleep")
 
     def _check_config(self) -> bool:
         d = _read_full_config()

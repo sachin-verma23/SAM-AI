@@ -178,10 +178,18 @@ def _ask_model(prompt: str) -> str:
     return extract_code(reply)
 
 
+def _lessons_for(text: str) -> str:
+    try:
+        from core import lessons
+        return lessons.for_prompt(text, limit=3)
+    except Exception:
+        return ""
+
+
 def _write_prompt(instruction: str, taken: set[str]) -> str:
     return (
         "Write a NEW skill (plugin) for SAM, a Windows voice assistant.\n"
-        f"What the user asked for: {instruction}\n\n{_RULES}\n"
+        f"What the user asked for: {instruction}\n\n{_RULES}\n{_lessons_for(instruction)}"
         f"Names already taken: {', '.join(sorted(taken)) or 'none'}\n\n"
         "The template every skill follows:\n```python\n"
         f"{_template()}\n```\n"
@@ -195,6 +203,7 @@ def _fix_prompt(goal: str, code: str, problem: str, taken: set[str]) -> str:
         f"What the skill must do: {goal}\n\n"
         f"The current code:\n```python\n{code}\n```\n\n"
         f"The problem to fix (exact error):\n{problem[:3000]}\n\n{_RULES}\n"
+        f"{_lessons_for(goal + ' ' + problem[:300])}"
         f"Names already taken by OTHER tools: {', '.join(sorted(taken)) or 'none'}\n\n"
         "Find the cause, fix it with the smallest correct change, keep everything that "
         "works. Reply with ONLY the complete fixed Python file in one ```python block."
@@ -422,6 +431,15 @@ def repair(name: str, problem: str, params: Optional[dict] = None, auto: bool = 
                 reg.load(path)
             return f"could not reload '{name}': {why}"
         _log(f"SKILL: '{name}' repaired and live again (old version: {backup.name}).")
+        try:
+            from core import lessons
+            first = (problem or "").strip().splitlines()
+            lessons.add(f"Skill '{name}' failed: {first[-1][:100] if first else 'bug'}",
+                        symptom=(problem or "")[:400], cause="bug in the skill's code",
+                        fix="repaired by the skill engine (checked, smoke-run, live again)",
+                        files=[f"sam_skills/{name}.py"], tags=["skill", name])
+        except Exception:
+            pass
         _say(f"[SKILL_FIXED] The skill '{name}' had a bug; SAM {'found and ' if auto else ''}"
              f"fixed it, tested it, and it works again. Tell the user in one short sentence"
              f"{' and, if they were waiting for its answer, offer to try again' if auto else ''}.")

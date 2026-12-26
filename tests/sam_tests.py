@@ -436,16 +436,29 @@ def test_wake_word_hey_sam() -> None:
     T = wake_sam.DEFAULT_THRESHOLD
     check(wake_sam.wake_in(res("hey", "sam", "wake", "up"), T), "'hey sam wake up' wakes it")
     check(wake_sam.wake_in(res("hi", "sam", "wake", "up"), T), "'hi sam wake up' wakes it")
+    check(wake_sam.wake_in(res("sam", "wake", "up"), T), "'sam wake up' (the 'hey' lost on a quiet mic) wakes it")
+    check(wake_sam.wake_in(res("hey", "scam", "wake", "up"), T)
+          and wake_sam.wake_in({"result": [{"word": "hey", "conf": 1}, {"word": "psalm", "conf": 0.4},
+                                           {"word": "wake", "conf": 1}, {"word": "up", "conf": 1}]}, T),
+          "a Sam look-alike after 'hey' wakes it; the name's own confidence is not used")
+    check(not wake_sam.wake_in(res("hey", "man", "wake", "up"), T)
+          and not wake_sam.wake_in(res("hey", "ram", "wake", "up"), T),
+          "a different name ('hey man wake up') does not")
+    check(wake_sam.wake_in(res("them", "wake", "up"), T),
+          "'them wake up' (how 'hey sam wake up' sounds said quickly) wakes it")
+    check(not wake_sam.wake_in(res("slam", "wake", "up"), T),
+          "without 'hey' only Sam itself counts ('please wake up' -> 'slam wake up' does not)")
     check(not wake_sam.wake_in(res("hey", "sam"), T), "'hey sam' alone does not")
-    check(not wake_sam.wake_in(res("hey", "sam", "[unk]"), T), "'hey sam' + anything else does not")
-    check(not wake_sam.wake_in(res("sam", "wake", "up"), T), "'sam wake up' without 'hey' does not")
-    check(not wake_sam.wake_in(res("hey", "sam", "wake", "up", conf=0.5), T),
-          "a low-confidence match does not")
-    check(wake_sam.verify_text("hey sam wake up") and wake_sam.verify_text("hi sam wake up"),
-          "second check: the free transcript of the phrase passes")
-    check(not wake_sam.verify_text("heyman wake up") and not wake_sam.verify_text("hey sam")
-          and not wake_sam.verify_text("please wake up the system"),
-          "second check: 'hey man wake up', 'hey sam', 'wake up the system' fail")
+    check(not wake_sam.wake_in(res("wake", "up"), T), "'wake up' alone does not")
+    w = [{"word": "hey", "conf": 1}, {"word": "sam", "conf": 1}, {"word": "wake", "conf": 0.5},
+         {"word": "up", "conf": 0.5}]
+    check(not wake_sam.wake_in({"result": w}, T), "a low-confidence 'wake up' does not")
+    check(wake_sam.name_only({"result": [{"word": "hey", "conf": 1}, {"word": "sam", "conf": 0.4}]}, T)
+          and wake_sam.command_only({"result": [{"word": "wake", "conf": 1}, {"word": "up", "conf": 1}]}, T),
+          "'hey sam' (pause) 'wake up' is recognised in two parts")
+    g = json.loads(wake_sam.GRAMMAR)
+    check("hey man wake up" in g and "hey sam wake up" in g and "[unk]" in g,
+          "the grammar holds look-alike names so Vosk has to choose")
 
     if wake_sam.is_ready():
         hits = []
@@ -454,6 +467,282 @@ def test_wake_word_hey_sam() -> None:
         det.stop()
     else:
         print("  SKIP  Vosk model not downloaded")
+
+
+def test_noise_gate() -> None:
+    section("Noise gate: the room is not sent between your words")
+    import numpy as np
+    from core.noise_gate import NoiseGate
+    rng = np.random.default_rng(0)
+    g = NoiseGate(16000)
+    blk = lambda amp, tone=0.0: np.clip(rng.normal(0, amp, 1024) + tone * np.sin(np.arange(1024) / 3.0),
+                                        -32768, 32767).astype(np.int16)
+    for _ in range(40):
+        g.observe(blk(300))                                   # asleep: learn the room
+    out = [g.process(blk(300)) for _ in range(30)]           # awake, ~2 s of room noise
+    quiet = lambda b: float(np.sqrt(np.mean(np.frombuffer(b, np.int16).astype(np.float32) ** 2)))
+    check(all(quiet(o) < 45 for o in out), "steady room noise is sent 20 dB quieter (floor learnt while asleep)")
+    check(abs(g.floor - 300) < 60, f"the room's level is learnt ({g.floor:.0f})")
+    first = g.process(blk(300, tone=4000))
+    check(len(first) == 3 * 2048 and any(first), "a voice opens the gate, with the blocks just before it")
+    speech = [g.process(blk(300, tone=4000)) for _ in range(10)]
+    check(all(any(o) for o in speech), "speech passes")
+    pause = [g.process(blk(300)) for _ in range(4)]          # 0.26 s pause inside a sentence
+    check(all(any(o) for o in pause), "a short pause inside a sentence stays open")
+    tail = [g.process(blk(300)) for _ in range(20)]
+    check(quiet(tail[-1]) < 45 and sum(1 for o in tail if quiet(o) > 100) <= 8,
+          "after you stop, the room goes quiet again within half a second")
+    g3 = NoiseGate(16000)
+    for _ in range(40):
+        g3.observe(blk(190))
+    soft = [g3.process(blk(190, tone=600)) for _ in range(10)]   # a quiet voice on a laptop mic
+    check(sum(1 for o in soft if quiet(o) > 300) >= 8,
+          "a quiet voice in a noisy room (RMS 190) gets through — the first gate blocked it")
+    off = NoiseGate(16000, enabled=False)
+    b = blk(300)
+    check(off.process(b) == b.tobytes(), "noise_gate=false passes the mic through unchanged")
+    check(NoiseGate(16000).process(np.zeros(1024, np.int16)) == bytes(2048), "digital silence stays silent")
+
+    # Turn watch: never stuck in LISTENING
+    import asyncio
+    import time as _time
+    import types as _types
+    import main
+
+    class FakeGate:
+        last_voice_at, voice_like_blocks, blocked_voice_blocks = 0.0, 0, 0
+        def reset_stats(self):
+            pass
+    class FakeSession:
+        def __init__(self): self.ended = 0
+        async def send_realtime_input(self, **kw):
+            self.ended += bool(kw.get("audio_stream_end"))
+    def fake(heard_after=None):
+        said = []
+        f = _types.SimpleNamespace(
+            _gate=FakeGate(), session=FakeSession(), ui=_types.SimpleNamespace(muted=False, write_log=lambda m: None),
+            _ptt_enabled=False, _wake_enabled=True, _awake=True, _voice=None, _heal=None,
+            _speaking_lock=__import__("threading").Lock(), _is_speaking=False,
+            _last_model_at=0.0, _last_heard=0.0, plugin_say=said.append,
+            last_user_words=lambda: (_time.monotonic(), "kal ka mausam batao"))
+        return f, said
+    async def scenario(f, heard):
+        task = asyncio.create_task(main.SamLive._run_turn_watch(f))
+        t0 = _time.monotonic()
+        while _time.monotonic() - t0 < 1.0:                  # he talks for a second
+            f._gate.last_voice_at = _time.monotonic()
+            f._gate.voice_like_blocks += 1
+            if heard and _time.monotonic() - t0 > 0.5:
+                f._last_heard = _time.monotonic()
+            await asyncio.sleep(0.06)
+        await asyncio.sleep(8.0 if heard else 6.5)
+        task.cancel()
+    a, said_a = fake()
+    b, said_b = fake()
+    async def both():
+        await asyncio.gather(scenario(a, False), scenario(b, True))
+    asyncio.run(both())
+    check(a.session.ended == 1, "nothing came back after he stopped -> the turn is ended for the server")
+    check(len(said_a) == 1 and "NOT_HEARD" in said_a[0], "still nothing -> SAM says it could not hear and asks again")
+    check(len(said_b) == 1 and "NO_REPLY" in said_b[0] and "kal ka mausam" in said_b[0],
+          "heard but no answer -> SAM is told to answer or say what it did catch")
+
+    # Barge-in: talking over SAM stops it; its own echo does not
+    import collections as _c
+    def barge(user_gain, echo_gain=0.4):
+        r = np.random.default_rng(3)
+        f = _types.SimpleNamespace(_barge_in=True, ui=_types.SimpleNamespace(muted=False), _phone_active=False,
+                                   _gate=None, _barge_buf=_c.deque(maxlen=12), _barge_votes=[],
+                                   _played=_c.deque(maxlen=200), _echo_ratios=_c.deque(maxlen=150))
+        for k in range(200):                                   # ~13 s of SAM talking
+            t = k * 0.064
+            env = 0.5 + 0.5 * abs(np.sin(k / 4.0))             # syllables
+            out = r.normal(0, 3000 * env, 1024)
+            f._played.append((t, 0.064, float(np.sqrt(np.mean(out ** 2)))))
+            mic = out * echo_gain + r.normal(0, 150, 1024)
+            if user_gain and k >= 120:
+                mic = mic + user_gain * 4000 * np.sin(np.arange(1024) * 0.2 + k)
+            held = main.SamLive._barge_check(f, np.clip(mic, -32768, 32767).astype(np.int16).reshape(-1, 1),
+                                             now=t + 0.05)
+            if held:
+                return k, held
+        return None, b""
+    k_none, _ = barge(0)
+    k_user, held = barge(1.0)
+    check(k_none is None, "SAM's own voice through the speakers does not interrupt it")
+    check(k_user is not None and 120 <= k_user <= 130 and len(held) >= 5 * 2048,
+          "the user talking over SAM stops it within ~0.6 s, and his first words are kept")
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    check("gate.process(indata)" in src, "the live mic path goes through the gate")
+
+
+def test_noise_meter() -> None:
+    section("Noise meter: room level on the window, click = check and reset")
+    import os, types as _types
+    import numpy as np
+    from core.noise_gate import NoiseGate, OPEN_RATIO, room_verdict, to_db
+    check([room_verdict(x) for x in (190, 450, 1000, 3000)] == ["QUIET", "OK", "NOISY", "LOUD"],
+          "room levels map to QUIET / OK / NOISY / LOUD")
+    check(abs(to_db(32768) - 0) < 0.01 and to_db(0) < -89, "dB scale: full scale 0 dB, silence -90")
+    import main
+    rng = np.random.default_rng(1)
+    g = NoiseGate(16000)
+    for _ in range(40):
+        g.observe(np.clip(rng.normal(0, 190, 1024), -32768, 32767).astype(np.int16))
+    g.open_ratio = 2.8                      # self-heal had tightened it
+    g.voice_like_blocks, g.blocked_voice_blocks = 20, 12
+    saved = []
+    heal = _types.SimpleNamespace(data={"gate_open_ratio": 2.8}, _save=lambda: saved.append(1))
+    f = _types.SimpleNamespace(_gate=g, _heal=heal, _mic_at=main.time.monotonic(), _mic_rms=200.0,
+                               _ptt_enabled=False, _voice=None,
+                               ui=_types.SimpleNamespace(muted=False))
+    rep = main.SamLive.noise_report(f, reset=True)
+    check("quiet" in rep and "dB" in rep, "the check names the room level")
+    check("60%" in rep, "the check says how much of the voice the filter held back")
+    check(g.open_ratio == OPEN_RATIO and "gate_open_ratio" not in heal.data and saved,
+          "a filter self-heal made stricter goes back to normal, and stays so after restart")
+    check(g.voice_like_blocks == 0, "voice stats start fresh after the check")
+    f.ui.muted, f._mic_rms = True, 0.0
+    rep = main.SamLive.noise_report(f, reset=True)
+    check("muted" in rep.lower() and "silence" in rep.lower(), "a muted / dead mic is reported")
+    f._mic_at = 0.0
+    check("not running" in main.SamLive.noise_report(f), "no audio at all is reported")
+    # the widget itself, drawn offscreen
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from gui.widgets import NoiseMeter
+    m = NoiseMeter()
+    check(m.verdict() == "WAIT", "no data yet: the meter says MEASURING")
+    m.set_info({"level": 2500, "floor": 190, "threshold": 361, "silent": False})
+    check(m.verdict() == "QUIET", "quiet room shown as QUIET")
+    pix = m.grab()
+    check(not pix.isNull() and pix.width() == 172, "the meter draws")
+    out = os.environ.get("SAM_METER_PNG")
+    if out:
+        pix.save(out)
+    m.set_info({"level": 0, "floor": 0, "threshold": 0, "silent": True})
+    check(m.verdict() == "OFF", "a silent mic shown as MIC SILENT")
+    clicked = []
+    m.clicked.connect(lambda: clicked.append(1))
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtCore import Qt
+    QTest.mouseClick(m, Qt.MouseButton.LeftButton)
+    check(clicked == [1], "clicking the meter asks for the check")
+
+
+def test_learning_from_problems_and_voice() -> None:
+    section("SAM learns from its problems and learns the owner's voice")
+    import numpy as np
+    import types as _types
+    from core import lessons, self_heal, voice_id, wake_sam
+    from core.noise_gate import NoiseGate
+    real_learnt = lessons.LEARNT_PATH
+    real_alias, real_bump = set(wake_sam.LEARNED_ALIASES), wake_sam.THRESHOLD_BUMP
+    with tempfile.TemporaryDirectory() as td:
+        lessons.LEARNT_PATH = Path(td) / "lessons.json"
+        try:
+            ids = {l["id"] for l in lessons.all_lessons()}
+            check({"noisy-room-stuck-listening", "wake-them-is-hey-sam", "idle-close-while-asleep"} <= ids,
+                  "the problems fixed so far are recorded as lessons")
+            hits = lessons.search("SAM stuck listening in a noisy room")
+            check(hits and hits[0]["id"] == "noisy-room-stuck-listening", "a problem is found by its symptom")
+            check("noise_gate" in lessons.for_prompt("mic noise, assistant keeps listening"),
+                  "coding agents get the matching lessons")
+            lessons.add("Chrome opened twice", symptom="two windows", cause="double call", fix="dedupe")
+            check(any(l["id"] == "chrome-opened-twice" for l in lessons.all_lessons()), "a new lesson is saved")
+            lessons.seen("noisy-room-stuck-listening")
+            check(lessons.by_signal("gate_open_long").get("seen") == 1, "a lesson counts how often it came back")
+
+            heal = self_heal.SelfHeal(Path(td) / "adapt.json", log=lambda m: None)
+            gate = NoiseGate(16000)
+            gate.open_for = lambda: 15.0
+            heal.apply_saved(gate, None)
+            heal.tick(awake=True, seconds_since_understood=20)
+            check(abs(gate.open_ratio - 2.2) < 1e-9, "stuck listening in noise -> the noise filter tightens itself")
+            heal2 = self_heal.SelfHeal(Path(td) / "adapt.json", log=lambda m: None)
+            g2 = NoiseGate(16000)
+            heal2.apply_saved(g2, None)
+            check(abs(g2.open_ratio - 2.2) < 1e-9, "what was learnt is applied again after a restart")
+            heal.tick(awake=True, seconds_since_understood=20)
+            check(abs(gate.open_ratio - 2.2) < 1e-9, "it does not keep tightening every tick")
+            heal.on_not_heard(0.7)
+            check(abs(gate.open_ratio - 1.95) < 1e-9, "could not hear him and the gate held his voice back -> it loosens")
+            heal.on_not_heard(0.1)
+            check(abs(gate.open_ratio - 1.95) < 1e-9, "... but not when the gate was not the cause")
+
+            wake_sam.LEARNED_ALIASES = set()
+            r = {"result": [{"word": w, "conf": 1.0} for w in ("hey", "man", "wake", "up")]}
+            check(not wake_sam.wake_in(r, 0.85) and wake_sam.heard_name(r) == "man", "'hey man wake up' is ignored at first")
+            for _ in range(2):
+                heal.on_wake_event("ignored", {"name": "man"})
+                heal.on_wake("manual")
+            check("man" in wake_sam.LEARNED_ALIASES and wake_sam.wake_in(r, 0.85),
+                  "ignored twice, then woken by hand -> SAM learns that word is the owner's 'Sam'")
+
+            heal.on_wake("word")
+            heal.on_sleep(user_spoke_since_wake=False)
+            check(abs(wake_sam.THRESHOLD_BUMP - 0.03) < 1e-9, "woke by itself and sent back to sleep -> wake phrase stricter")
+
+            calls = []
+            heal.voice = _types.SimpleNamespace(adjust_threshold=lambda d: calls.append(d) or 0.5,
+                                                learn_from=lambda pcm, force=False: calls.append("learn"))
+            heal.on_wake_event("voice_rejected", {"score": 0.4, "pcm": b"x" * 10})
+            heal.on_wake("manual")
+            check(calls[:2] == [-0.03, "learn"], "owner's voice rejected, then woken by hand -> check relaxed, phrase learnt")
+            check("ratio 1.95" in heal.summary(), "what SAM adapted can be told")
+        finally:
+            lessons.LEARNT_PATH = real_learnt
+            wake_sam.LEARNED_ALIASES, wake_sam.THRESHOLD_BUMP = real_alias, real_bump
+
+        # Voice profile maths (no model needed)
+        v = voice_id.VoiceID(Path(td) / "voice.json", log=lambda m: None)
+        check(not v.ready and v.verify(b"\0" * 64000) == (None, None), "no profile yet -> nobody is blocked")
+        rng = np.random.default_rng(0)
+        base = rng.normal(0, 1, 128)
+        for _ in range(4):
+            v.add_sample(base + rng.normal(0, 0.3, 128))
+        check(v.ready and voice_id.MIN_THRESHOLD <= v.threshold <= voice_id.MAX_THRESHOLD,
+              f"4 samples make a profile (threshold {v.threshold:.2f})")
+        check(v.score(base + rng.normal(0, 0.3, 128)) > v.threshold > v.score(rng.normal(0, 1, 128)),
+              "the same voice scores above the threshold, another below")
+        v2 = voice_id.VoiceID(Path(td) / "voice.json", log=lambda m: None)
+        check(v2.ready and len(v2._samples) == 4, "the profile is kept on disk")
+        before = v.threshold
+        check(abs(v.adjust_threshold(-0.03) - (before - 0.03)) < 1e-6, "the threshold can be relaxed")
+
+    # Voice lock in the gate
+    def run_gate(verdict):
+        g = NoiseGate(16000)
+        segs = []
+        g.on_segment = segs.append
+        g.verifier = lambda pcm: verdict
+        noise = lambda: np.clip(rng.normal(0, 200, 1024), -32768, 32767).astype(np.int16)
+        voice = lambda: np.clip(rng.normal(0, 200, 1024) + 5000 * np.sin(np.arange(1024) / 3.0),
+                                -32768, 32767).astype(np.int16)
+        for _ in range(40):
+            g.observe(noise())
+        out = [g.process(voice()) for _ in range(25)] + [g.process(noise()) for _ in range(30)]
+        import time as _t
+        _t.sleep(0.2)
+        out += [g.process(noise()) for _ in range(5)]
+        loud = lambda b: float(np.sqrt(np.mean(np.frombuffer(b, np.int16).astype(np.float32) ** 2))) > 1000
+        return sum(len(o) for o in out if loud(o)), segs
+    sent_ok, segs = run_gate(True)
+    sent_no, _ = run_gate(False)
+    check(sent_ok >= 25 * 2048 and segs and len(segs[0]) >= 25 * 2048,
+          "voice lock: the owner's phrase is sent in full (after the check) and handed to the voice profile")
+    check(sent_no == 0, "voice lock: another voice's phrase is not sent at all")
+
+    from actions.voice_profile import voice_profile
+    from actions.lessons import lessons as lessons_tool
+    check("status=done" in voice_profile({"action": "status"}), "voice_profile status works")
+    check("noise" in lessons_tool({"action": "search", "query": "noise listening"}).lower(),
+          "the lessons tool finds an earlier problem")
+    src = (ROOT / "core" / "self_update.py").read_text(encoding="utf-8") + \
+        (ROOT / "core" / "skill_engine.py").read_text(encoding="utf-8")
+    check(src.count("for_prompt") >= 2 and src.count("lessons.add") + src.count("_lessons.add") >= 2,
+          "self-update and the skill engine read lessons first and record what they fixed")
 
 
 def test_background_start_and_sleep() -> None:
@@ -1205,6 +1494,9 @@ TESTS = [
     test_memory_edit_and_history,
     test_history_forever_small_and_by_date,
     test_wake_word_hey_sam,
+    test_noise_gate,
+    test_noise_meter,
+    test_learning_from_problems_and_voice,
     test_background_start_and_sleep,
     test_gestures,
     test_setup_script_on_a_fresh_install,

@@ -887,6 +887,9 @@ def paint_icon(p: QPainter, kind: str, r: QRectF, col: QColor) -> None:
     elif kind == "close":
         p.drawLine(QLineF(cx - s * 0.5, cy - s * 0.5, cx + s * 0.5, cy + s * 0.5))
         p.drawLine(QLineF(cx + s * 0.5, cy - s * 0.5, cx - s * 0.5, cy + s * 0.5))
+    elif kind == "power":
+        p.drawArc(QRectF(cx - s * 0.72, cy - s * 0.62, s * 1.44, s * 1.44), 60 * 16, -300 * 16)
+        p.drawLine(QLineF(cx, cy - s * 0.9, cx, cy - s * 0.1))
     elif kind == "sound":
         p.drawPolygon(QPolygonF([QPointF(cx - s * 0.8, cy - s * 0.3), QPointF(cx - s * 0.4, cy - s * 0.3),
                                  QPointF(cx, cy - s * 0.7), QPointF(cx, cy + s * 0.7),
@@ -1035,6 +1038,117 @@ class StateChip(QWidget):
         p.setPen(QPen(col))
         p.drawText(QRectF(38, 0, W - 44, H), Qt.AlignmentFlag.AlignVCenter,
                    p.fontMetrics().elidedText(self._state, Qt.TextElideMode.ElideRight, int(W - 44)))
+        p.end()
+
+
+class NoiseMeter(QWidget):
+    """How loud the room is, next to the power button.
+
+    The bar is the mic level right now (dB). The thin tick is the room's noise
+    floor; the bright tick is where the noise filter opens — a voice must get
+    past it to reach SAM. If you talk and the bar never passes the bright tick,
+    SAM cannot hear you: click the meter to see why and reset the filter.
+    Fed from the voice thread through SamUI.set_noise; drawn here only."""
+
+    clicked = pyqtSignal()
+    DB_LO, DB_HI = -70.0, -10.0
+    _COLOURS = {"QUIET": "GREEN", "OK": "PRI", "NOISY": "ACC", "LOUD": "RED"}
+    _WORDS = {"QUIET": "QUIET ROOM", "OK": "SOME NOISE", "NOISY": "NOISY",
+              "LOUD": "TOO LOUD", "OFF": "MIC SILENT", "WAIT": "MEASURING"}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(172, 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._info: dict = {}
+        self._peak = self.DB_LO
+        self._at = 0.0
+        self.setToolTip("Room noise. Talk: the bar must cross the bright mark for SAM "
+                        "to hear you. Click for a check and to reset the noise filter.")
+        self._stale = QTimer(self)          # no data for a while → say so
+        self._stale.timeout.connect(self.update)
+        self._stale.start(1000)
+
+    def set_info(self, info: dict) -> None:
+        self._info = dict(info or {})
+        self._at = time.monotonic()
+        lvl = self._db(self._info.get("level", 0.0))
+        self._peak = max(lvl, self._peak - 1.5)      # slow fall, easy to read
+        self.update()
+
+    def verdict(self) -> str:
+        i = self._info
+        if not i or time.monotonic() - self._at > 3.0:
+            return "WAIT"
+        if i.get("silent"):
+            return "OFF"
+        floor = float(i.get("floor") or 0.0)
+        if floor <= 0:
+            return "WAIT"
+        from core.noise_gate import room_verdict
+        return room_verdict(floor)
+
+    def _db(self, rms) -> float:
+        from core.noise_gate import to_db
+        return to_db(float(rms or 0.0))
+
+    def _x(self, db: float, x0: float, w: float) -> float:
+        f = (db - self.DB_LO) / (self.DB_HI - self.DB_LO)
+        return x0 + w * min(1.0, max(0.0, f))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        W, H = self.width(), self.height()
+        v = self.verdict()
+        col = qcol(getattr(C, self._COLOURS.get(v, "TEXT_DIM")))
+        p.setBrush(QBrush(blend(col, 0.08)))
+        p.setPen(QPen(blend(col, 0.45), 1))
+        p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), 7, ("tl", "br")))
+
+        i = self._info
+        floor = float(i.get("floor") or 0.0)
+        level = float(i.get("level") or 0.0)
+        thr = float(i.get("threshold") or 0.0)
+        live = v not in ("WAIT", "OFF")
+        # label row
+        p.setFont(px_font(8, QFont.Weight.DemiBold, spacing=1.6))
+        p.setPen(QPen(col))
+        p.drawText(QRectF(8, 2, W - 16, 14), Qt.AlignmentFlag.AlignVCenter, self._WORDS.get(v, v))
+        if live:
+            p.setPen(QPen(qcol(C.TEXT_DIM)))
+            p.drawText(QRectF(8, 2, W - 16, 14),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                       f"{self._db(floor):.0f} dB")
+        # bar
+        x0, w, y, h = 8.0, W - 16.0, 19.0, 8.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(qcol(C.BAR_BG)))
+        p.drawRect(QRectF(x0, y, w, h))
+        if live:
+            lvl_db = self._db(level)
+            passing = thr > 0 and level >= thr
+            bar_col = qcol(C.GREEN) if passing else blend(col, 0.75)
+            p.setBrush(QBrush(bar_col))
+            p.drawRect(QRectF(x0, y, self._x(lvl_db, x0, w) - x0, h))
+            p.setPen(QPen(with_alpha(bar_col, 0.8), 1))
+            px = self._x(self._peak, x0, w)
+            p.drawLine(QPointF(px, y), QPointF(px, y + h))
+            # floor tick (dim) and filter-opens tick (bright)
+            p.setPen(QPen(qcol(C.TEXT_DIM), 1))
+            fx = self._x(self._db(floor), x0, w)
+            p.drawLine(QPointF(fx, y - 2), QPointF(fx, y + h + 2))
+            if thr > 0:
+                p.setPen(QPen(qcol(C.WHITE), 1.6))
+                tx = self._x(self._db(thr), x0, w)
+                p.drawLine(QPointF(tx, y - 3), QPointF(tx, y + h + 3))
         p.end()
 
 

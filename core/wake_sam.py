@@ -20,15 +20,23 @@ HOW A DETECTION IS DECIDED
     (default 0.85, "wake_threshold" in config): "sam" for the name, the mean of
     "wake up" for the command. Anything less never wakes it.
 
-    The grammar recogniser can only answer with grammar phrases, so it hears
-    "hey man, wake up" as the command at full confidence. Each hit is therefore
-    checked a second time: the last 3 s of audio go through the same model with
-    no grammar, and that transcript must contain "sam ... wake up" too.
+    A grammar recogniser must pick one of its phrases, so with only "hey sam
+    wake up" in it, "hey man, wake up" came out as the command at full
+    confidence. The grammar therefore also holds look-alike names — "hey man
+    wake up", "hey son wake up", "hey some wake up"… (DECOYS): Vosk has to
+    choose, and only the "sam" choice wakes SAM. (A second pass through the
+    free recogniser was tried first; on a quiet laptop mic it heard "" or
+    "yes am" for a real "Hey Sam, wake up" and SAM never woke.)
 
-    Measured on synthetic speech (Windows SAPI voice): "Hey Sam, wake up" and
-    "Hi Sam, wake up" woke it; "Hey Sam", "Hey Sam, what time is it", "Sam,
-    go to sleep mode", "wake up", "Hey man, wake up" and "Please wake up the
-    system" did not. A real microphone
+    "Hey Sam … (pause) … wake up" counts too, within SPLIT_GAP seconds.
+    The last few utterances containing "wake" are kept in memory/wake_debug/
+    (local, git-ignored) to diagnose a miss.
+
+    Measured on synthetic speech (Windows SAPI voice) with and without
+    background noise: the phrase, "Hi Sam, wake up" and the paused form woke
+    it; "Hey Sam", "Hey Sam, what time is it", "Sam, go to sleep mode",
+    "wake up", "Hey man, wake up" and "Please wake up the system" did not.
+    A real microphone
     in a real room is noisier: raise the threshold if it wakes by itself,
     lower it if it misses you.
 
@@ -42,7 +50,6 @@ from __future__ import annotations
 import collections
 import json
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -59,20 +66,68 @@ DEFAULT_THRESHOLD = 0.85
 WAKE_WORDS = ("hey", "hi", "okay")
 COMMAND = ("wake", "up")
 PHRASE = "Hey Sam, wake up"
-GRAMMAR = json.dumps([f"{w} sam {' '.join(COMMAND)}" for w in WAKE_WORDS]
-                     + [f"{w} sam" for w in WAKE_WORDS] + ["[unk]"])
+# The name slot. Vosk must pick one of these, so a different name ("hey man")
+# lands on a decoy instead of on "sam". Words that sound like Sam on a real
+# voice ("psalm" is pronounced the same) count as Sam.
+SAM_ALIASES = ("sam", "psalm", "them", "scam", "same", "some", "sun", "sang", "slam", "son", "send")
+# "psalm" is pronounced "sam"; "them" is "hey sam" said quickly ("(h)ey-sam"),
+# heard on the owner's own voice — so neither needs the "hey" in front.
+EXACT_SAM = ("sam", "psalm", "them")
+DECOYS = ("man", "mam", "ram", "dan", "pam", "tam")
+_NAMES = SAM_ALIASES + DECOYS
+GRAMMAR = json.dumps([f"{w} {n} {' '.join(COMMAND)}" for w in WAKE_WORDS for n in _NAMES]
+                     + [f"{n} {' '.join(COMMAND)}" for n in _NAMES]      # "hey" lost or not said
+                     + [f"{w} {n}" for w in WAKE_WORDS for n in _NAMES]
+                     + [" ".join(COMMAND), "[unk]"])
+SPLIT_GAP = 4.0       # "Hey Sam … (pause) … wake up" still counts within this
 
 
-# Second opinion: the grammar recogniser can only answer with grammar phrases,
-# so "hey man, wake up" comes out as "hey sam wake up" at full confidence. The
-# free recogniser hears it as "heyman wake up". A wake needs both to agree.
-VERIFY_SECONDS = 3.0
-_VERIFY_RE = re.compile(r"\bsam\b.{0,12}\bwake\s*up\b")
+MAX_UTTERANCE_SECONDS = 15.0
+
+# Set at run time by core/self_heal and main.py (module level, so the detector
+# needs no new constructor arguments):
+LEARNED_ALIASES: set = set()     # name-slot words learnt as the owner's "sam"
+THRESHOLD_BUMP = 0.0             # added to the "wake up" confidence needed
+voice_check = None               # callable(pcm) -> (True/False/None, score)
+on_event = None                  # callable(kind, info): 'ignored', 'voice_rejected', 'woke'
 
 
-def verify_text(text: str) -> bool:
-    """True if a free (unconstrained) transcript holds 'sam ... wake up'."""
-    return bool(_VERIFY_RE.search((text or "").lower()))
+def _emit(kind: str, info: dict) -> None:
+    cb = on_event
+    if cb:
+        try:
+            cb(kind, info)
+        except Exception:
+            pass
+
+
+def heard_name(result: dict) -> str:
+    """The word in the name slot, just before 'wake up' ('' if none)."""
+    words = [w.get("word") for w in result.get("result") or []]
+    for i in range(1, len(words) - 1):
+        if (words[i], words[i + 1]) == COMMAND:
+            return words[i - 1] if words[i - 1] not in WAKE_WORDS else ""
+    return ""
+DEBUG_DIR = Path(__file__).resolve().parent.parent / "memory" / "wake_debug"
+DEBUG_KEEP = 5
+
+
+def _confident(words: list, want: tuple, threshold: float) -> bool:
+    if tuple(w.get("word") for w in words) != want:
+        return False
+    return sum(float(w.get("conf", 0)) for w in words) / len(words) >= threshold
+
+
+def name_only(result: dict, threshold: float) -> bool:
+    """The utterance was just '<hey|hi|okay> sam'."""
+    words = result.get("result") or []
+    return (len(words) == 2 and words[0].get("word") in WAKE_WORDS
+            and words[1].get("word") in SAM_ALIASES)
+
+
+def command_only(result: dict, threshold: float) -> bool:
+    """The utterance was just 'wake up'."""
+    return _confident(result.get("result") or [], COMMAND, threshold)
 
 
 def is_installed() -> bool:
@@ -121,20 +176,27 @@ def install_and_download(logger: Callable[[str], None] = print,
 
 
 def wake_in(result: dict, threshold: float) -> bool:
-    """True if a Vosk result holds '<hey|hi|okay> sam wake up', confidently.
+    """True if a Vosk result holds '<hey|hi|okay> <sam> wake up', with "wake
+    up" confident. The name must be Sam or sound like it (SAM_ALIASES); a
+    decoy name ("hey man wake up") never wakes SAM. The name's own confidence
+    is not used: with the look-alikes in the grammar it is split between them
+    (0.3-0.5 for a clear "Sam"), which is the point of having them.
 
     "hey sam" is in the grammar too, so Vosk does not stretch a plain "hey sam"
     into the full command — but on its own it never wakes SAM."""
     words = result.get("result") or []
-    n = 2 + len(COMMAND)
+    n = 1 + len(COMMAND)                 # "<sam> wake up"
     for i in range(len(words) - n + 1):
         w = words[i:i + n]
-        if (w[0].get("word") in WAKE_WORDS and w[1].get("word") == "sam"
-                and tuple(x.get("word") for x in w[2:]) == COMMAND):
-            name = float(w[1].get("conf", 0))
-            command = sum(float(x.get("conf", 0)) for x in w[2:]) / len(COMMAND)
-            if min(name, command) >= threshold:
-                return True
+        if not _confident(w[1:], COMMAND, threshold):
+            continue
+        name = w[0].get("word")
+        greeted = i > 0 and words[i - 1].get("word") in WAKE_WORDS
+        # With "hey" any Sam look-alike counts; without it ("hey" lost on a quiet
+        # mic, or not said) only Sam itself — "please wake up" can land on "slam".
+        accepted = (set(SAM_ALIASES) if greeted else set(EXACT_SAM)) | LEARNED_ALIASES
+        if name in accepted:
+            return True
     return False
 
 
@@ -154,8 +216,9 @@ class SamWakeDetector:
         self._rec = None
         self._ready = False
         self._reset_pending = False
-        self._recent: collections.deque = collections.deque()
-        self._recent_bytes = 0
+        self._utt: collections.deque = collections.deque()   # audio of this utterance
+        self._utt_bytes = 0
+        self._name_at = 0.0                                  # when 'hey sam' alone was heard
 
     def start(self) -> bool:
         if self._running:
@@ -211,6 +274,7 @@ class SamWakeDetector:
             pass
 
     def _loop(self) -> None:
+        import time
         while self._running:
             try:
                 chunk = self._queue.get()
@@ -219,19 +283,39 @@ class SamWakeDetector:
                 if self._reset_pending:
                     self._reset_pending = False
                     self._rec = self._new_recognizer()
-                    self._recent.clear()
-                    self._recent_bytes = 0
+                    self._forget()
                 self._remember(chunk)
-                if self._rec.AcceptWaveform(chunk):
-                    hit = (wake_in(json.loads(self._rec.Result()), self._threshold)
-                           and self._confirm())
-                else:
-                    hit = False
+                if not self._rec.AcceptWaveform(chunk):
+                    continue
+                result = json.loads(self._rec.Result())
+                audio = b"".join(self._utt)
+                now = time.monotonic()
+                thr = min(0.97, self._threshold + THRESHOLD_BUMP)
+                hit = wake_in(result, thr) or (
+                    command_only(result, thr)
+                    and now - self._name_at <= SPLIT_GAP)        # "hey sam … wake up"
+                if hit and voice_check is not None:
+                    try:
+                        ok, score = voice_check(audio)
+                    except Exception:
+                        ok, score = None, None
+                    if ok is False:
+                        hit = False
+                        self._logger(f"Wake word: not your voice (match {score:.2f}) — ignored.")
+                        _emit("voice_rejected", {"score": score, "pcm": audio})
+                    else:
+                        _emit("woke", {"score": score, "pcm": audio})
+                if "wake" in (result.get("text") or ""):
+                    self._keep_debug(audio, result, hit)
+                    if not hit:
+                        _emit("ignored", {"name": heard_name(result)})
+                self._name_at = now if name_only(result, self._threshold) else self._name_at
+                self._utt.clear()
+                self._utt_bytes = 0
                 if hit:
                     self._drain()
                     self._rec = self._new_recognizer()   # one utterance = one wake
-                    self._recent.clear()
-                    self._recent_bytes = 0
+                    self._forget()
                     try:
                         self._on_detect()
                     except Exception as e:
@@ -239,28 +323,41 @@ class SamWakeDetector:
             except Exception as e:
                 self._logger(f"Wake word: recognition error — {e}")
 
-    def _remember(self, chunk: bytes) -> None:
-        """Keep the last VERIFY_SECONDS of audio for the second opinion."""
-        self._recent.append(chunk)
-        self._recent_bytes += len(chunk)
-        limit = int(VERIFY_SECONDS * SAMPLE_RATE * 2)
-        while self._recent_bytes > limit and len(self._recent) > 1:
-            self._recent_bytes -= len(self._recent.popleft())
+    def _forget(self) -> None:
+        self._utt.clear()
+        self._utt_bytes = 0
+        self._name_at = 0.0
 
-    def _confirm(self) -> bool:
-        """Re-hear the recent audio with no grammar; it must say 'sam ... wake up'."""
+    def _remember(self, chunk: bytes) -> None:
+        """Keep this utterance's audio (capped) for the debug recording."""
+        self._utt.append(chunk)
+        self._utt_bytes += len(chunk)
+        limit = int(MAX_UTTERANCE_SECONDS * SAMPLE_RATE * 2)
+        while self._utt_bytes > limit and len(self._utt) > 1:
+            self._utt_bytes -= len(self._utt.popleft())
+
+    def _keep_debug(self, audio: bytes, result: dict, hit: bool) -> None:
+        """Log what was heard and keep the last DEBUG_KEEP recordings. Never raises."""
+        words = " ".join(f"{w.get('word')}({float(w.get('conf', 0)):.2f})"
+                         for w in result.get("result") or [])
+        self._logger(f"Wake word: {'woke' if hit else 'ignored'} — heard {words or repr(result.get('text'))}")
         try:
-            import vosk
-            rec = vosk.KaldiRecognizer(self._model, SAMPLE_RATE)
-            rec.AcceptWaveform(b"".join(self._recent))
-            text = json.loads(rec.FinalResult()).get("text", "")
-        except Exception as e:
-            self._logger(f"Wake word: second check failed — {e}")
-            return False
-        ok = verify_text(text)
-        if not ok:
-            self._logger(f"Wake word: ignored — heard '{text}'.")
-        return ok
+            import time
+            import wave
+            DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+            name = time.strftime("%Y%m%d-%H%M%S") + ("-woke" if hit else "-ignored")
+            with wave.open(str(DEBUG_DIR / f"{name}.wav"), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(SAMPLE_RATE)
+                w.writeframes(audio)
+            (DEBUG_DIR / f"{name}.json").write_text(json.dumps(result), encoding="utf-8")
+            old = sorted(DEBUG_DIR.glob("*.wav"))[:-DEBUG_KEEP]
+            for p in old:
+                p.unlink(missing_ok=True)
+                p.with_suffix(".json").unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _drain(self) -> None:
         try:

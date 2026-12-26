@@ -1,0 +1,213 @@
+{
+  "about": "Problems SAM has had, what caused them and how they were fixed. Read by core/lessons.py: shown to SAM's coding agents before they change code, searchable by voice (lessons tool), and the ones with a 'remedy' are applied automatically by core/self_heal.py when their 'signal' is seen again. Lessons SAM learns at run time go to memory/lessons.json (local).",
+  "lessons": [
+    {
+      "id": "noisy-room-stuck-listening",
+      "title": "In a noisy room SAM stayed in LISTENING and never answered",
+      "symptom": "Awake, the user talks, the state stays LISTENING; noise is 'heard' as words (\"Verdad? 25,0\" and a dice roll).",
+      "cause": "Gemini Live ends a turn when the audio goes quiet. Room noise streamed continuously, so the turn never ended.",
+      "fix": "core/noise_gate.py: send silence instead of room noise between the user's words; floor learnt continuously, also while asleep. Plus the turn watch in main.py: if the server neither transcribes nor answers after the user stops, end the turn and say 'I could not hear you'.",
+      "signal": "gate_open_long",
+      "remedy": "tighten_gate",
+      "files": [
+        "core/noise_gate.py",
+        "main.py"
+      ],
+      "tags": [
+        "noise",
+        "listening",
+        "mic",
+        "vad",
+        "shor",
+        "sunai"
+      ]
+    },
+    {
+      "id": "gate-blocked-quiet-voice",
+      "title": "The noise gate blocked the owner's voice — SAM heard nothing and stayed in LISTENING",
+      "symptom": "Awake, the user talks, no transcript at all, state stays LISTENING.",
+      "cause": "Gate opened only at 2.6x the room level and sent zeros when closed; on a laptop mic in a room at RMS ~190 the voice never reached 2.6x.",
+      "fix": "Gate opens at 1.9x and sends the room 20 dB quieter instead of cutting it; main's turn watch ends the turn (audio_stream_end) and SAM says it could not hear; self-heal loosens the gate when it held back a voice.",
+      "signal": "not_heard_gate_blocked",
+      "remedy": "loosen_gate",
+      "files": [
+        "core/noise_gate.py",
+        "main.py",
+        "core/self_heal.py"
+      ],
+      "tags": [
+        "noise",
+        "listening",
+        "mic",
+        "quiet",
+        "sunai",
+        "atka"
+      ]
+    },
+    {
+      "id": "barge-in",
+      "title": "Talking over SAM did not stop it",
+      "symptom": "SAM kept speaking while the user tried to interrupt; nothing he said reached the model.",
+      "cause": "The mic was not streamed while SAM spoke (to avoid it hearing its own echo), and nothing watched for the user.",
+      "fix": "main._barge_check: learn the room's echo coupling (mic level / what SAM is playing, median) while SAM talks; 5 of 7 blocks well above it (2.5x) and above the room noise = the user -> interrupt() and send the held blocks so his first words are not lost. Spectrum-only EchoGuard could not separate two similar voices and its 0-1 level saturated. interrupt() discards the rest of the answer only if the server is still sending it.",
+      "files": [
+        "main.py",
+        "core/echo.py"
+      ],
+      "tags": [
+        "interrupt",
+        "barge-in",
+        "beech",
+        "rok",
+        "chup"
+      ]
+    },
+    {
+      "id": "wake-second-check-window",
+      "title": "\"Hey Sam, wake up\" was heard but SAM did not wake (3-second window)",
+      "symptom": "Log: 'Wake word: ignored — heard them / a scam / (empty)'.",
+      "cause": "The second check re-heard only the last 3 s; in a real room Vosk ends the utterance late, so the phrase had already left the window.",
+      "fix": "Re-hear the whole utterance; later replaced by look-alike names in the grammar (see wake-free-check-quiet-mic).",
+      "files": [
+        "core/wake_sam.py"
+      ],
+      "tags": [
+        "wake",
+        "hey sam",
+        "jaag",
+        "sleep"
+      ]
+    },
+    {
+      "id": "wake-free-check-quiet-mic",
+      "title": "Wake word never fired on a quiet laptop mic",
+      "symptom": "Grammar pass matched, free-transcript check heard '' or 'yes am'.",
+      "cause": "A recogniser with no grammar cannot decode quiet speech that a grammar-constrained one can.",
+      "fix": "Drop the free check; put look-alike names in the grammar (hey man / hey ram …) so Vosk must choose, and wake only on Sam or a Sam-sounding word.",
+      "files": [
+        "core/wake_sam.py"
+      ],
+      "tags": [
+        "wake",
+        "quiet",
+        "mic",
+        "vosk"
+      ]
+    },
+    {
+      "id": "wake-them-is-hey-sam",
+      "title": "\"hey sam\" said quickly is recognised as \"them\"",
+      "symptom": "Log: 'ignored — heard them(1.00) wake(1.00) up(1.00)' for the owner's real phrase.",
+      "cause": "'(h)ey-sam' merges into 'them'; it was listed as a decoy name.",
+      "fix": "'them' counts as Sam (EXACT_SAM). The self-heal loop now learns such words by itself: a word heard in place of 'sam' just before the user wakes SAM by hand.",
+      "signal": "wake_ignored_then_manual",
+      "remedy": "learn_wake_alias",
+      "files": [
+        "core/wake_sam.py",
+        "core/self_heal.py"
+      ],
+      "tags": [
+        "wake",
+        "pronunciation",
+        "accent"
+      ]
+    },
+    {
+      "id": "voice-rejected-owner",
+      "title": "Voice check rejected the owner",
+      "symptom": "'not your voice' in the log, then the owner wakes SAM by hand.",
+      "cause": "A cold, a new mic or a new room moves the voice print below the threshold.",
+      "fix": "Lower the voice threshold a little and learn that phrase as a new sample.",
+      "signal": "voice_rejected_then_manual",
+      "remedy": "relax_voice_check",
+      "files": [
+        "core/voice_id.py",
+        "core/self_heal.py"
+      ],
+      "tags": [
+        "voice",
+        "aawaz",
+        "pehchan"
+      ]
+    },
+    {
+      "id": "false-wake",
+      "title": "SAM woke when nobody called it",
+      "symptom": "Woken by the wake word, then put back to sleep within seconds with nothing said.",
+      "cause": "Something in the room sounded like the phrase.",
+      "fix": "Raise the confidence 'wake up' needs, a little each time it happens (three times).",
+      "signal": "woke_then_slept_unused",
+      "remedy": "raise_wake_threshold",
+      "files": [
+        "core/wake_sam.py",
+        "core/self_heal.py"
+      ],
+      "tags": [
+        "wake",
+        "false"
+      ]
+    },
+    {
+      "id": "idle-close-while-asleep",
+      "title": "Long error tracebacks in the log every few minutes while asleep",
+      "symptom": "1008 'Session closed due to client inactivity' inside an ExceptionGroup.",
+      "cause": "Asleep, SAM sends Gemini nothing, so Gemini closes the idle session. Normal.",
+      "fix": "main._is_idle_close looks inside exception groups; reconnect quietly with one log line.",
+      "files": [
+        "main.py"
+      ],
+      "tags": [
+        "reconnect",
+        "1008",
+        "inactivity"
+      ]
+    },
+    {
+      "id": "import-main-side-effects",
+      "title": "Tests importing main.py exited because a SAM was running",
+      "symptom": "`import main` ran the single-instance check and sys.exit(0).",
+      "cause": "Start-up code at module level ran on import, not only when started as the app.",
+      "fix": "Guard it with `_AS_APP = __name__ == '__main__'`.",
+      "files": [
+        "main.py"
+      ],
+      "tags": [
+        "tests",
+        "import",
+        "instance"
+      ]
+    },
+    {
+      "id": "dirty-tree-skills-failed",
+      "title": "New skills and self-updates failed with a git error",
+      "symptom": "Self-update refused to start: working tree not clean.",
+      "cause": "Uncommitted changes (and files SAM writes at run time) in the repo.",
+      "fix": "sam_skills/ and run-time files excluded from self-update; skills written by core/skill_engine and loaded live.",
+      "files": [
+        "core/self_update.py",
+        "core/skill_engine.py"
+      ],
+      "tags": [
+        "git",
+        "skill",
+        "self-update"
+      ]
+    },
+    {
+      "id": "sleep-mode-skill-clash",
+      "title": "\"Sam, go to sleep mode\" locked the PC",
+      "symptom": "Saying go to sleep mode locked Windows instead of putting SAM to sleep.",
+      "cause": "A skill named sleep_mode was described with the same words.",
+      "fix": "SAM's own sleep is handled in main.py (_SLEEP_RE) before the model; the skill now answers only 'PC lock karo'.",
+      "files": [
+        "main.py",
+        "sam_skills/sleep_mode.py"
+      ],
+      "tags": [
+        "sleep",
+        "lock",
+        "skill"
+      ]
+    }
+  ]
+}

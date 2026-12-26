@@ -96,6 +96,7 @@ from datetime import datetime
 from pathlib import Path
 
 import sounddevice as sd
+import collections
 import numpy as np
 from google import genai
 from google.genai import types
@@ -834,6 +835,39 @@ class SamLive:
         self._ptt                  = None    # core.hotkey.PushToTalk
         self._out_level            = 0.0     # level of the audio being played right now
         self._echo                 = EchoGuard()
+        try:
+            from core.noise_gate import NoiseGate
+            from memory.config_manager import get_noise_gate_enabled
+            self._gate = NoiseGate(SEND_SAMPLE_RATE, enabled=get_noise_gate_enabled())
+        except Exception as e:
+            print(f"[SAM] noise gate unavailable: {e}")
+            self._gate = None
+        self._last_heard = 0.0      # last time the server transcribed the user
+        self._last_model_at = 0.0   # last time the model said or did anything
+        # Barge-in: talking over SAM stops it (see the mic callback).
+        try:
+            from memory.config_manager import get_barge_in_enabled
+            self._barge_in = get_barge_in_enabled()
+        except Exception:
+            self._barge_in = True
+        self._barge_votes: list[bool] = []
+        self._barge_buf: collections.deque = collections.deque(maxlen=12)
+        self._played: collections.deque = collections.deque(maxlen=200)   # (start, dur, rms) of output
+        self._echo_ratios: collections.deque = collections.deque(maxlen=150)  # mic/output while SAM talks
+        self._woke_at = 0.0
+        # Learning from its own problems (core/self_heal) and the owner's voice
+        # (core/voice_id): what was learnt before is put back in place now.
+        self._voice = None
+        self._heal = None
+        try:
+            from core import self_heal, voice_id
+            from core import wake_sam as _ws
+            self._heal = self_heal.SelfHeal(notify=self.ui.write_log)
+            _ws.on_event = self._heal.on_wake_event
+            voice_id.rewire_hook = self._wire_voice
+            self._wire_voice()
+        except Exception as e:
+            print(f"[SAM] self-heal unavailable: {e}")
         # `stream.write()` returns when the buffer accepts the audio, not when the
         # speaker has finished with it, so sound is still in the room after the
         # speaking flag drops. Streaming the microphone during that gap is how an
@@ -1016,6 +1050,14 @@ class SamLive:
         self.ui.on_wake_toggle   = self._ui_wake_toggle   # (enable: bool) -> str
         self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
+        # Header noise meter: fed from the mic level, click = check + reset.
+        try:
+            self.ui.on_noise_clicked = lambda: threading.Thread(
+                target=self._noise_check, daemon=True, name="noise-check").start()
+            threading.Thread(target=self._noise_meter_loop, daemon=True,
+                             name="noise-meter").start()
+        except Exception as e:
+            print(f"[SAM] noise meter unavailable: {e}")
 
     # ── Wake word: state machine ─────────────────────────────────────────────
 
@@ -1132,6 +1174,22 @@ class SamLive:
             return self._wake_detector.start()
         return True
 
+    def _wire_voice(self) -> None:
+        """Connect the voice profile to the wake word and the noise gate, as the
+        settings say. Called at start and again by voice_id.rewire()."""
+        from core import voice_id
+        from core import wake_sam as _ws
+        from memory.config_manager import get_voice_check_wake, get_voice_lock
+        self._voice = voice_id.get() if voice_id.is_ready() else None
+        v, g = self._voice, self._gate
+        if self._heal is not None:
+            self._heal.apply_saved(g, v)
+        _ws.voice_check = v.verify if (v is not None and get_voice_check_wake()) else None
+        if g is not None:
+            g.on_segment = v.submit_segment if v is not None else None
+            g.verifier = ((lambda pcm: v.verify(pcm)[0])
+                          if (v is not None and v.ready and get_voice_lock()) else None)
+
     def _on_wake_detected(self) -> None:
         """Called from the detector thread when the wake phrase is heard."""
         self.wake(reason="wake word")
@@ -1140,6 +1198,10 @@ class SamLive:
         if self._awake:
             return
         self._awake = True
+        self._woke_at = time.monotonic()
+        if self._heal is not None:
+            self._heal.on_wake("word" if reason == "wake word"
+                               else "manual" if "tapped" in reason else "other")
         self._last_user_speech = time.monotonic()   # start the auto-sleep clock now
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
@@ -1155,6 +1217,8 @@ class SamLive:
         if not self._awake:
             return
         self._awake = False
+        if self._heal is not None:
+            self._heal.on_sleep(user_spoke_since_wake=self._last_heard > self._woke_at)
         detector = getattr(self, "_wake_detector", None)
         if detector is not None:
             detector.reset()        # nothing heard before sleeping may wake it again
@@ -1162,10 +1226,211 @@ class SamLive:
         self.ui.set_state("SLEEPING")
         self.ui.write_log(f"SYS: Sleeping — {reason}. Say '{wake_phrase()}' to wake me.")
 
+    async def _run_turn_watch(self) -> None:
+        """Never leave the user hanging in LISTENING (lesson noisy-room-stuck-listening).
+
+        The mic side knows when the user spoke (the noise gate's voice stats);
+        the server side shows whether anything came of it. After he stops:
+          1. 1.2 s and the server has neither transcribed him nor answered —
+             tell it the audio stream ended, which forces the end of the turn;
+          2. 4 s after that, still nothing — SAM says it could not hear and asks
+             him to repeat (and core/self_heal loosens the gate if it held back
+             his voice);
+          3. it transcribed him but gave no answer for 6 s — SAM says it did not
+             catch all of it, quoting what it heard, and asks again.
+        Talking non-stop for 15 s (a noisy room keeping the gate open) also
+        ends the turn. Each step happens once per utterance."""
+        STOP_S, NOT_HEARD_S, NO_REPLY_S, MAX_TALK_S = 1.2, 4.0, 6.0, 15.0
+        MIN_VOICE_BLOCKS, NAG_GAP_S = 10, 30.0      # ~0.6 s of voice; one "can't hear" per 30 s
+        last_nag = 0.0
+        start = ended = 0.0
+        asked = replied_prompt = False
+        while True:
+            await asyncio.sleep(0.25)
+            try:
+                gate = self._gate
+                if (gate is None or not self.session or self.ui.muted or self._ptt_enabled
+                        or (self._wake_enabled and not self._awake)
+                        or (self._voice is not None and self._voice.enrolling())):
+                    start = 0.0
+                    continue
+                with self._speaking_lock:
+                    speaking = self._is_speaking
+                now = time.monotonic()
+                if speaking:
+                    start = 0.0
+                    gate.reset_stats()
+                    continue
+                voice_at = gate.last_voice_at
+                if not start:
+                    if now - voice_at < 0.3:                   # he started talking
+                        start, ended, asked, replied_prompt = voice_at, 0.0, False, False
+                        gate.reset_stats()
+                    continue
+                answered = self._last_model_at > start
+                heard = self._last_heard > start
+                if answered:
+                    start = 0.0
+                    continue
+                talking = now - voice_at < STOP_S
+                long_talk = talking and now - start > MAX_TALK_S
+                if not ended and ((not talking and gate.voice_like_blocks >= 6) or long_talk):
+                    ended = now
+                    print("[SAM] Turn watch: no reply yet — ending the turn for the server.")
+                    try:
+                        await self.session.send_realtime_input(audio_stream_end=True)
+                    except Exception as e:
+                        print(f"[SAM] Turn watch: stream end failed: {e}")
+                    continue
+                if ended and not heard and not asked and now - ended >= NOT_HEARD_S:
+                    asked = True
+                    if gate.voice_like_blocks < MIN_VOICE_BLOCKS or now - last_nag < NAG_GAP_S:
+                        start = 0.0          # a short noise, or asked very recently: stay quiet
+                        continue
+                    last_nag = now
+                    blocked = gate.blocked_voice_blocks / max(1, gate.voice_like_blocks)
+                    if self._heal is not None:
+                        self._heal.on_not_heard(blocked)
+                    self.ui.write_log("SYS: I could not hear what you said.")
+                    self.plugin_say(
+                        "[NOT_HEARD] The user just spoke but nothing came through clearly "
+                        "(noise or a quiet mic). Tell him in ONE short sentence, warmly, in "
+                        "his language, that you could not hear him properly and ask him to "
+                        "say it again a little closer to the mic. Do not guess what he said.")
+                    start = 0.0
+                    continue
+                if heard and not replied_prompt and now - max(self._last_heard, ended) >= NO_REPLY_S:
+                    replied_prompt = True
+                    if now - last_nag < NAG_GAP_S:
+                        start = 0.0
+                        continue
+                    last_nag = now
+                    t_said, said = self.last_user_words()
+                    quote = f' ("{said[:200]}")' if said and t_said >= start else ""
+                    self.plugin_say(
+                        f"[NO_REPLY] You have not answered what the user just said{quote}. "
+                        "If it was meant for you and you understood it, answer now. If it was "
+                        "unclear or cut off, tell him in one short sentence that you did not "
+                        "catch all of it — say what you did hear — and ask him to repeat. If it "
+                        "was clearly not meant for you (TV, other people), say nothing. Never "
+                        "act on a guess.")
+                    start = 0.0
+            except Exception as e:
+                print(f"[SAM] Turn watch: {e}")
+
+    # ── Noise meter (header) ─────────────────────────────────────────────────
+    def _noise_meter_loop(self) -> None:
+        """Four times a second: mic level, room floor and where the noise
+        filter opens → the header meter. The loudest block of each slice is
+        sent, so a word shows even between two updates."""
+        from core.noise_gate import MIN_OPEN_RMS
+        quiet_since = None
+        while True:
+            time.sleep(0.25)
+            try:
+                at = getattr(self, "_mic_at", 0.0)
+                if not at or time.monotonic() - at > 2.0:
+                    continue                      # mic not running: meter says MEASURING
+                level = getattr(self, "_mic_rms", 0.0)
+                now = time.monotonic()
+                if level < 2.0:                   # digital silence = muted / dead mic
+                    quiet_since = quiet_since or now
+                else:
+                    quiet_since = None
+                gate = self._gate
+                floor = gate.floor if gate is not None else 0.0
+                thr = (max(MIN_OPEN_RMS, floor * gate.open_ratio)
+                       if gate is not None and gate.enabled else 0.0)
+                self.ui.set_noise({"level": level, "floor": floor, "threshold": thr,
+                                   "silent": bool(quiet_since and now - quiet_since > 3.0)})
+            except Exception:
+                time.sleep(2)
+
+    def noise_report(self, reset: bool = True) -> str:
+        """A plain check of the mic and room. With reset, a noise filter that
+        self-heal made stricter goes back to normal."""
+        from core.noise_gate import OPEN_RATIO, MIN_OPEN_RMS, room_verdict, to_db
+        gate = self._gate
+        lines, fixed = [], []
+        at = getattr(self, "_mic_at", 0.0)
+        level = getattr(self, "_mic_rms", 0.0)
+        if not at or time.monotonic() - at > 2.0:
+            lines.append("MIC: no sound coming in at all — the microphone is not running. "
+                         "Check that it is plugged in and allowed in Windows privacy settings.")
+        elif level < 2.0:
+            lines.append("MIC: complete silence — the mic is muted (Windows or the mic's own "
+                         "switch) or the wrong device is chosen.")
+        if self.ui.muted:
+            lines.append("SAM's mic button is OFF (muted) — tap it to turn it on.")
+        if self._ptt_enabled:
+            lines.append("Push-to-talk is ON — SAM hears you only while the key is held.")
+        if gate is None or not gate.enabled:
+            lines.append("Noise filter: off — everything the mic hears goes to SAM.")
+        else:
+            floor = gate.floor
+            verdict = room_verdict(floor)
+            thr = max(MIN_OPEN_RMS, floor * gate.open_ratio)
+            words = {"QUIET": "quiet — a good place to talk",
+                     "OK": "a little noise — fine at normal speaking volume",
+                     "NOISY": "noisy — speak up, sit closer, or use earphones with a mic",
+                     "LOUD": "too loud — SAM will struggle; move somewhere quieter or use a headset"}
+            lines.append(f"Room: {to_db(floor):.0f} dB, {words[verdict]}.")
+            lines.append(f"Your voice must pass {to_db(thr):.0f} dB to reach SAM "
+                         f"(the bright mark on the meter).")
+            share = (gate.blocked_voice_blocks / gate.voice_like_blocks
+                     if gate.voice_like_blocks >= 10 else 0.0)
+            if share >= 0.4:
+                lines.append(f"{share:.0%} of what sounded like your voice stayed under that mark.")
+            if reset and gate.open_ratio > OPEN_RATIO:
+                old = gate.open_ratio
+                gate.open_ratio = OPEN_RATIO
+                if self._heal is not None:
+                    try:
+                        self._heal.data.pop("gate_open_ratio", None)
+                        self._heal._save()
+                    except Exception:
+                        pass
+                fixed.append(f"the noise filter had been made stricter ({old}); put back to normal ({OPEN_RATIO})")
+            gate.reset_stats()
+        try:
+            if gate is not None and gate.verifier is not None:
+                lines.append("Voice lock is ON — only your learnt voice gets through. "
+                             "If SAM ignores you, say or type 'voice lock off'.")
+        except Exception:
+            pass
+        if fixed:
+            lines.append("Fixed: " + "; ".join(fixed) + ".")
+        lines.append("Test: talk normally and watch the meter — the bar should turn green "
+                     "and cross the bright mark. If the room is quiet and it still does not, "
+                     "move closer to the mic or raise the mic volume in Windows sound settings.")
+        return "\n".join(lines)
+
+    def _noise_check(self) -> None:
+        try:
+            text = self.noise_report(reset=True)
+            self.ui.show_content("MIC & NOISE CHECK", text)
+            self.ui.write_log("SYS: noise check — " + text.splitlines()[0])
+        except Exception as e:
+            self.ui.write_log(f"SYS: noise check failed: {e}")
+
     async def _run_sleep_watch(self) -> None:
         """Auto-sleep after the configured silence window (wake-word mode only)."""
         while True:
             await asyncio.sleep(5)
+            voice = self._voice
+            if voice is not None:
+                enrolling = voice.enrolling()
+                if getattr(self, "_was_enrolling", False) and not enrolling:
+                    st = voice.status()
+                    msg = (f"Voice learnt — {st['samples']} samples; only your voice wakes me now."
+                           if st["ready"] else
+                           f"I got only {st['samples']} clear phrase(s) — say 'learn my voice' again and keep talking.")
+                    self.ui.write_log(f"SYS: {msg}")
+                    self.plugin_say(f"[VOICE PROFILE] {msg} Tell the user in one short sentence.")
+                self._was_enrolling = enrolling
+            if self._heal is not None:          # a known problem back? fix it (core/self_heal)
+                self._heal.tick(awake=self._awake or not self._wake_enabled,
+                                seconds_since_understood=time.monotonic() - self._last_heard)
             if not self._wake_enabled or not self._awake:
                 continue
             # Asleep with no detector running is asleep for good.
@@ -1756,9 +2021,58 @@ class SamLive:
         except Exception:
             pass
 
+    def _barge_check(self, indata, now: float | None = None) -> bytes:
+        """One mic block while SAM is speaking. Returns the held audio (the
+        user's first words) when he is talking over SAM, else b"". Called from
+        the audio thread: cheap, never raises.
+
+        How it tells him from SAM's own voice coming back through the mic: the
+        ratio mic level / what SAM is playing at that moment is learnt while SAM
+        talks (the room's echo coupling — median of the last ~10 s). Someone
+        talking over SAM pushes that ratio well above it (BARGE_RATIO) for
+        BARGE_BLOCKS blocks in a row, and the mic must also clear the room's
+        noise. Spectrum-based EchoGuard alone could not separate two similar
+        voices, and its 0-1 level saturates, so raw RMS is used."""
+        BARGE_RATIO, BARGE_BLOCKS, WINDOW, WARM = 2.5, 5, 7, 30
+        try:
+            if not self._barge_in or self.ui.muted or self._phone_active:
+                return b""
+            now = time.time() if now is None else now
+            self._barge_buf.append(indata.copy())
+            rms = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2)))
+            playing = [r for (t0, d, r) in list(self._played) if t0 - 0.1 <= now <= t0 + d + 0.35]
+            out = max(playing) if playing else 0.0
+            if out < 200.0:                    # a pause in SAM's speech: nothing to compare
+                return b""
+            ratio = rms / out
+            coupling = float(np.median(self._echo_ratios)) if len(self._echo_ratios) >= WARM else None
+            gate = self._gate
+            floor = gate.floor if gate is not None else 0.0
+            user = (coupling is not None and ratio > max(coupling * BARGE_RATIO, 0.05)
+                    and rms >= max(350.0, floor * 2.4))
+            votes = self._barge_votes
+            votes.append(bool(user))
+            if len(votes) > WINDOW:
+                del votes[0]
+            if not user:
+                self._echo_ratios.append(ratio)   # learn only from blocks that are just echo
+            if sum(votes) < BARGE_BLOCKS:         # 5 of the last 7 blocks (~0.45 s)
+                return b""
+            votes.clear()
+            held = b"".join(b.tobytes() for b in self._barge_buf)
+            self._barge_buf.clear()
+            return held
+        except Exception:
+            return b""
+
     def interrupt(self) -> None:
         """Stop SAM mid-speech: drain queued audio and open mic immediately."""
-        self._interrupted = True
+        # Discard the rest of this answer only if the server is still sending
+        # it. If the whole turn already arrived, the NEXT turn_complete belongs
+        # to the reply to what the user is saying now, and must not be skipped.
+        done = self._turn_done_event
+        self._interrupted = not (done is not None and done.is_set())
+        self._barge_votes = []
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -2257,10 +2571,28 @@ class SamLive:
             # detector, which runs its model in ITS OWN thread — the cost here is
             # only a queue push, so the audio path is never slowed. When wake word
             # is off (default) or we're awake, this is a single boolean check.
+            # ── Learning the owner's voice ───────────────────────────────────
+            # While enrolling, nothing goes to the model (SAM must not answer
+            # the text being read out); each phrase goes to core/voice_id via
+            # the gate's on_segment.
+            try:                                 # for the header noise meter
+                self._mic_rms = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2)))
+                self._mic_at = time.monotonic()
+            except Exception:
+                pass
+            voice = self._voice
+            if voice is not None and voice.enrolling():
+                gate = self._gate
+                if gate is not None:
+                    gate.process(indata)
+                return
             if self._wake_enabled and not self._awake:
                 det = self._wake_detector
                 if det is not None:
                     det.feed(indata)
+                gate = self._gate
+                if gate is not None:
+                    gate.observe(indata)     # learn the room's noise while asleep
                 return
             with self._speaking_lock:
                 sam_speaking = self._is_speaking
@@ -2275,15 +2607,18 @@ class SamLive:
             # the echo of what we are playing right now", sustained long enough
             # that a cough or a keystroke cannot trigger it.
             if sam_speaking:
-                # Nothing is streamed while SAM talks.
-                #
-                # Interrupting by voice used to live here: `EchoGuard` can pick a
-                # user out from under our own echo, and `core/echo.py` still does
-                # that for the tail below. Re-enabling is small — classify each
-                # block here and call interrupt() after `required_blocks` of
-                # agreement — but it depends on the listener's room, so it stays
-                # out until it can be tried on real hardware.
-                return
+                # ── Barge-in ── the user talks over SAM: stop and listen.
+                # EchoGuard tells his voice from SAM's own echo; the level must
+                # also clear the room's noise (the gate's floor), or a noisy
+                # room would cut SAM off all the time. The blocks that proved
+                # it are sent once SAM stops, so his first words are not lost.
+                held = self._barge_check(indata)
+                if held:
+                    print("[SAM] ✋ You talked over me — stopping to listen.")
+                    loop.call_soon_threadsafe(self.interrupt)
+                    loop.call_soon_threadsafe(
+                        self.out_queue.put_nowait, {"data": held, "mime_type": "audio/pcm"})
+                return              # nothing else is streamed while SAM talks
 
             # ── Echo tail ────────────────────────────────────────────────────
             # The speaking flag has dropped but the speakers have not finished.
@@ -2310,7 +2645,10 @@ class SamLive:
                 return
             
             if not self.ui.muted and not self._phone_active:
-                data = indata.tobytes()
+                # Room noise between words is sent as silence, so the server
+                # hears the end of the turn even in a noisy room (core/noise_gate).
+                gate = self._gate
+                data = gate.process(indata) if gate is not None else indata.tobytes()
                 loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
                     {"data": data, "mime_type": "audio/pcm"}
@@ -2434,6 +2772,8 @@ class SamLive:
                                 print("[SAM] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
 
+                    if response.data or getattr(response, "tool_call", None):
+                        self._last_model_at = time.monotonic()
                     if response.data:
                         if self._interrupted:
                             pass  # discard: interrupted
@@ -2451,6 +2791,7 @@ class SamLive:
                         sc = response.server_content
 
                         if sc.output_transcription and sc.output_transcription.text:
+                            self._last_model_at = time.monotonic()
                             txt = _clean_transcript(sc.output_transcription.text)
                             # A turn that involves a tool call passes through
                             # several turn_completes, and the API re-sends the
@@ -2472,6 +2813,7 @@ class SamLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                self._last_heard = self._last_user_speech
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -2657,6 +2999,11 @@ class SamLive:
                     # yielded frames, so a block too short to analyse cannot
                     # shift everything after it out of step with the audio.
                     self._play_cursor += pcm.size / RECEIVE_SAMPLE_RATE
+                    try:      # for barge-in: how loud we are at each moment of playback
+                        self._played.append((at, pcm.size / RECEIVE_SAMPLE_RATE,
+                                             float(np.sqrt(np.mean(pcm.astype(np.float32) ** 2)))))
+                    except Exception:
+                        pass
                     if frames:
                         frames = self._visemes.frames(frames, hop)
                         self.ui.push_visemes(frames, hop, at)
@@ -3428,6 +3775,8 @@ class SamLive:
                         tg.create_task(self._run_background_monitor())
                         tg.create_task(self._run_proactive_mode())
                     tg.create_task(self._run_sleep_watch())
+                    if self._engine_caps is None:          # Gemini Live only
+                        tg.create_task(self._run_turn_watch())
                     tg.create_task(self._push_status())
                     if self._engine_mode() == "auto":
                         tg.create_task(self._watch_connectivity())

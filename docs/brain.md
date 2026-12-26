@@ -112,6 +112,10 @@ Result (offline end-to-end test): warm-up ~65 s, then replies in **5–17 s**; "
 | `dashboard_port` | 8765 | HTTP port (HTTPS = +1) |
 | `confirm_actions` | see `core/policy.py` | e.g. `{"move_files": false, "close_app": true}` |
 | `wake_threshold` | 0.85 | Hey Sam word confidence; raise if it wakes by itself |
+| `barge_in` | true | Talking over SAM stops it and it listens |
+| `voice_check_wake` | true | Once a voice profile exists, only the owner's voice wakes SAM |
+| `voice_lock` | false | While awake, only the owner's phrases reach the model (each held ~1 s) |
+| `noise_gate` | true | Room noise between your words is sent as silence (`core/noise_gate.py`) |
 | `wake_auto_sleep_minutes` | 0 | Minutes without speech before SAM falls asleep again; 0 = only when told "Sam, go to sleep mode" |
 | `gestures_enabled` | false | webcam gestures |
 | `gesture_actions` | see `core/gestures.py` | remap a gesture to any `computer_settings` action, `wake_sam`, or `""` |
@@ -149,6 +153,7 @@ Say what you want added or changed ("apne code mein … badlo"). **No CONFIRM** 
 - "ab se Hindi / English / Hinglish mein baat karo", "jo bhasha main bolun usi mein jawab do" → `sam_settings set_language`
 - "offline mode", "online mode", "auto mode" → `sam_settings set_mode`
 - "lite mode on karo" → `sam_settings set_lite`
+- "meri aawaz pehchanna seekho" → `voice_profile learn` · "sirf meri aawaz suno" → `voice_profile lock_on` · "yeh problem pehle hui thi?" / "isse seekh lo" → `lessons search / add` · "tumne khud se kya seekha?" → `lessons adapted`
 - "kal humne kya baat ki thi?", "pichle mahine ki 2 tareekh ko kya baat hui?", "maine folder ka naam kya bataya tha?" → `conversation_history`
 - Personality (`prompts/prompt.txt` `[BROTHER]`): a brother, not a service — answers the feeling first when the user is low, follows up on what he was worried about, fits advice to his situation, saves worries/plans with save_memory; calls him "bhai" (never "sir") unless `user_name` is set; Tele-MANAS 14416 / 112 if he sounds hopeless
 - "gestures on / off karo", "kaun se gestures hain?" → `gesture_control`
@@ -280,6 +285,10 @@ detector, push-to-talk poller, metrics sampler, audio-device prefetch.
 | `hotkey.py` | Push-to-talk (Ctrl+Space). Global on Windows via `GetAsyncKeyState` polling. |
 | `wake_word.py` | Front for the wake word: settings, `wake_phrase()` ("Hey Sam, wake up"), threshold; the detector itself is `wake_sam.py` (Vosk). |
 | `wake_sam.py` | "Hey Sam, wake up" detector: Vosk grammar pass + second free-transcript check on the last 3 s. |
+| `noise_gate.py` | Sends the room 20 dB quieter between the user's words (not cut — the first version cut it and opened only at 2.6x, which blocked a quiet voice on a laptop mic): learns the noise floor (20th percentile of the last ~5 s, also while asleep), opens at 1.9x floor, 0.45 s hangover, 2 blocks pre-roll; voice stats for the turn watch; voice lock. Without it a noisy room kept Gemini waiting for the end of the turn (SAM stuck in LISTENING) and noise was "heard" as words. `noise_gate: false` turns it off. |
+| `voice_id.py` | Learns the owner's voice: Vosk speaker model (`models/vosk-model-spk-0.4`, 13 MB) → 128-d voice print; profile = up to 40 samples in `memory/voice_profile.json`; threshold = own spread − 0.14 (0.40–0.68) + what self-heal adjusted. Enrol: 45 s of reading aloud (SAM muted). Keeps learning from phrases that match clearly. Measured on two synthetic female voices: same 0.59–0.76, other 0.34–0.64 — a filter, not a lock. |
+| `lessons.py` | SAM's memory of its own problems: `knowledge/lessons.json` (in git) + `memory/lessons.json` (learnt here). `search`, `add`, `seen`, `by_signal`, `for_prompt` (shown to the coding agents before they change code). |
+| `self_heal.py` | Detects a known problem's signal and applies its remedy; changes saved in `memory/adaptations.json` and re-applied at start: gate open ≥12 s with nothing understood → noise filter +0.4 (max 4.5); a word heard instead of "sam" twice, each followed by a hand wake within 20 s → that word wakes SAM; voice rejected then hand wake → threshold −0.03 + phrase learnt; woke by itself and slept within 10 s unused → "wake up" confidence +0.03 (max 3×). |
 | `instance.py` | One SAM at a time + desktop ON/OFF control on 127.0.0.1:47631 (`ping` / `show` / `quit`). |
 | `platform_support.py` | Detects Wayland or missing macOS permissions; tells the user and the model. |
 | `lazyimport.py` | `LazyModule` proxy so `pyautogui` and `playwright` load only when used. |
@@ -730,8 +739,13 @@ Other uses: **sidecar** (one-shot calls go to another model when Gemini's text q
 
 ## 20. Wake word, push-to-talk, echo guard, lip-sync
 
-- **Wake word** (`core/wake_word.py` → `core/wake_sam.py`): SAM listens for **"Hey Sam, wake up"** (also "Hi / Okay Sam, wake up") with Vosk (model `models/vosk-model-small-en-in-0.4`), on its own thread, mic frames pushed by a queue. "Hey Sam" alone, or anything else, does **not** wake it. Two passes: the grammar recogniser must hear `<hey|hi|okay> sam wake up` with confidence ≥ `wake_threshold`, then the last 3 s of audio are re-heard with **no** grammar and that transcript must contain "sam … wake up" (the grammar pass alone hears "hey man, wake up" as the command at full confidence). Synthetic test: 8/8. While asleep **nothing is streamed** to Gemini and any tool call left over is refused. Also wakes by WAKE NOW, push-to-talk, or a remote command.
+- **Wake word** (`core/wake_word.py` → `core/wake_sam.py`): SAM listens for **"Hey Sam, wake up"** (also "Hi / Okay Sam, wake up", "Sam, wake up") with Vosk (model `models/vosk-model-small-en-in-0.4`), on its own thread. "Hey Sam" alone, or anything else, does **not** wake it. The grammar holds the phrase with look-alike names too ("hey man wake up", "hey ram wake up"…): Vosk must choose, and only Sam or a Sam-sounding word wakes it (`SAM_ALIASES` after "hey"; `EXACT_SAM` = sam / psalm / them without it — "them" is "hey sam" said quickly, seen on the owner's voice). "wake up" must be confident (`wake_threshold`); the name's own confidence is not used. "Hey Sam … (pause) … wake up" counts within 4 s. A free-transcript second check was tried first and dropped: on a quiet laptop mic it heard "" for a real phrase. The last 5 utterances containing "wake" are kept in `memory/wake_debug/` (wav + json, git-ignored) to diagnose a miss. Synthetic test: 30/30 at three noise levels. While asleep **nothing is streamed** to Gemini and any tool call left over is refused. Also wakes by the **power button in the header** (next to ⚙ — click again to sleep), WAKE NOW, push-to-talk, or a remote command.
 - **Sleep:** "Sam, go to sleep mode", "sleep mode", "Sam so jao" (also in Devanagari) — matched by `_SLEEP_RE` in `main.py` on the user's own transcript, so it works every time without the model. Auto-sleep is **off** by default (`wake_auto_sleep_minutes`, 0 = never). While asleep Gemini closes the idle session every few minutes ("client inactivity"); SAM reconnects quietly (`_is_idle_close`).
+- **Voice check:** once a voice profile exists, the wake phrase must also be in the owner's voice (`voice_check_wake`, default on); "not your voice (match x)" in the log otherwise. **Voice lock** (`voice_lock`, default off): while awake the noise gate holds each phrase 1 s, checks the voice on a worker thread, then sends it or drops it. During enrolment nothing is sent to the model.
+- **Learning from problems:** every wake event (ignored + the word heard, voice rejected, woke) goes to `core/self_heal`; so do hand wakes and sleeps. See the `self_heal.py` row in §4.
+- **Turn watch** (`main._run_turn_watch`, Gemini Live): after the user stops, if the server has neither transcribed nor answered within 1.2 s it sends `audio_stream_end` (forces the end of the turn); 4 s later still nothing → SAM says it could not hear and asks him to repeat (≥0.6 s of voice, at most once per 30 s; self-heal loosens the gate if it held his voice back); transcribed but unanswered for 6 s → SAM is told to answer or say what it did catch. 15 s of non-stop "talking" also ends the turn. The prompt says: never act on a misheard line.
+- **Noise meter** (header, next to the power button — `gui/widgets.NoiseMeter`, fed by `main._noise_meter_loop` 4x/s through `SamUI.set_noise`): QUIET / SOME NOISE / NOISY / TOO LOUD from the room's noise floor (`noise_gate.room_verdict`: <300, <700, <1500 RMS), MIC SILENT for a dead/muted mic. Bar = mic level now (green once it passes the filter); dim tick = room floor, bright tick = where the filter opens. Click → `main.noise_report`: mic, mute, push-to-talk, room, how much of the voice the filter held back, voice lock — and a filter self-heal made stricter goes back to normal.
+- **Barge-in** (`main._barge_check`, setting `barge_in`, default on): while SAM speaks, mic level / SAM's own playback level is learnt as the echo coupling; 5 of 7 blocks above 2.5x it (and above the room noise) = the user talking over SAM → `interrupt()` and the held blocks are sent so his first words are kept. Simulated: user at normal level stops SAM in 0.4–1.3 s, SAM's own echo (up to 1.2x) never did.
 - **Started asleep:** the startup routines (opening briefing) are held back and run once on the first wake (`RoutineEngine.woke()`).
 - **Push-to-talk** (`core/hotkey.py`): Ctrl+Space; global on Windows (polls `GetAsyncKeyState` 30 times a second), window-only elsewhere. With a local engine, the key release ends the turn.
 - **Echo guard** (`core/echo.py`): compares band energies of the mic against what is playing and calibrates itself. Used only for the echo tail; voice barge-in is disabled.
@@ -785,6 +799,10 @@ In `run()`'s `except BaseException`:
 | `memory/long_term.json` | Facts about you and session summaries | Yes (forgets everything) |
 | `memory/history/` | Every conversation (today plain, earlier days `.xz`) + `summaries.json` | Yes (SAM forgets what was said); one day = delete that day's file |
 | `memory/sam.log`, `sam.old.log` | SAM's output when started from the desktop icon | Yes |
+| `memory/voice_profile.json` | The owner's voice prints | Yes (SAM forgets your voice) |
+| `memory/adaptations.json` | What self-heal changed (noise filter, extra wake words, thresholds) | Yes (back to defaults) |
+| `memory/lessons.json` | Lessons learnt on this PC | Yes (built-in lessons stay) |
+| `memory/wake_debug/` | Last 5 utterances containing "wake" (wav + json) | Yes |
 | `memory/boot_guard.json`, `.log` | Self-update boot guard state | Yes, when SAM is running fine |
 | `memory/routines.json` | Routines and quiet hours | Yes (built-ins re-seeded) |
 | `memory/tasks/` | Task checkpoints and saved pages | Yes |

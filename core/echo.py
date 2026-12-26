@@ -173,6 +173,23 @@ class EchoGuard:
         """1.0 = fully explained by our own output, 0.0 = nothing to do with it."""
         return self._last_sim
 
+    def louder_than_echo(self, level: float, factor: float = 2.5,
+                         when: float | None = None) -> bool:
+        """True if the mic is much louder than our own echo could be right now
+        (learnt echo gain x the loudest output of the last 0.4 s). A second
+        test beside is_user_speech: two similar voices (the user and the
+        assistant's voice) share a spectrum, but someone talking over the
+        speakers still adds a lot of level. Needs a calibrated gain."""
+        try:
+            if not self.calibrated:
+                return False
+            t = time.monotonic() if when is None else when
+            recent = [lv for ts, _, lv in self._hist if 0.0 <= t - ts <= 0.4]
+            expected = self._gain * (max(recent) if recent else 0.0)
+            return level > max(_MIN_LEVEL * 2, expected * factor)
+        except Exception:
+            return False
+
     def reset(self) -> None:
         """Playback stopped — drop the history, keep what was learned."""
         self._hist.clear()

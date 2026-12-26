@@ -278,6 +278,22 @@ class SamUI:
         except Exception:
             pass
 
+    def set_noise(self, info: dict) -> None:
+        """Thread-safe: feed the header noise meter — keys level, floor,
+        threshold (int16 RMS) and silent (bool)."""
+        try:
+            self._win._noise_sig.emit(dict(info))
+        except Exception:
+            pass
+
+    @property
+    def on_noise_clicked(self):
+        return self._win.on_noise_clicked
+
+    @on_noise_clicked.setter
+    def on_noise_clicked(self, cb):
+        self._win.on_noise_clicked = cb
+
     def set_status(self, **values) -> None:
         """Thread-safe: update the footer status chips (ai, model, net,
         camera, wake). Only the keys given change."""

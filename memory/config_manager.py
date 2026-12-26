@@ -289,6 +289,38 @@ def save_turn_tuning(values: dict) -> None:
     _write_config(data)
 
 
+def get_noise_gate_enabled() -> bool:
+    """Send silence instead of room noise between the user's words (core/noise_gate.py).
+    On by default: in a noisy room the server otherwise never hears the end of
+    a turn and SAM stays in LISTENING. "noise_gate": false turns it off."""
+    return bool(load_api_keys().get("noise_gate", True))
+
+
+def get_barge_in_enabled() -> bool:
+    """Talking over SAM stops it and it listens (main.py, core/echo.EchoGuard).
+    On by default; "barge_in": false if its own voice keeps cutting it off."""
+    return bool(load_api_keys().get("barge_in", True))
+
+
+def get_voice_check_wake() -> bool:
+    """Only the owner's voice wakes SAM, once a voice profile exists (core/voice_id)."""
+    return bool(load_api_keys().get("voice_check_wake", True))
+
+
+def save_voice_check_wake(enabled: bool) -> None:
+    _save_flag("voice_check_wake", enabled)
+
+
+def get_voice_lock() -> bool:
+    """While awake, only the owner's phrases reach the model (core/noise_gate +
+    core/voice_id). Off by default: it holds each phrase ~1 s to check it."""
+    return bool(load_api_keys().get("voice_lock", False))
+
+
+def save_voice_lock(enabled: bool) -> None:
+    _save_flag("voice_lock", enabled)
+
+
 def get_proactive_audio_enabled() -> bool:
     """Whether the model gets to decide an utterance was not aimed at it and
     stay quiet.

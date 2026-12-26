@@ -33,6 +33,9 @@ memory/boot_guard.json
 memory/boot_guard.log
 memory/sam.log
 memory/sam.old.log
+memory/lessons.json
+memory/adaptations.json
+memory/voice_profile.json
 config/*.broken-*
 reports/
 uploads/
@@ -70,3 +73,6 @@ logs/
 downloads/
 screenshots/
 models/
+
+# Wake-word debug recordings (local only)
+memory/wake_debug/
