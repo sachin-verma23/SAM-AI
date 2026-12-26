@@ -11,7 +11,10 @@ DEFAULTS (True = ask first)
     overwrite_files   writing over an existing file, or moving / copying onto one
     move_files        moving files or folders somewhere else
     organize_files    tidying the Desktop (moves many files at once)
-    send_message      sending a message to another person
+    send_message      sending a message to another person (Telegram, Instagram, ...)
+    send_whatsapp     sending a WhatsApp message — the owner turned this OFF
+                      (2026-12-26): sent at once, but only through the verified
+                      WhatsApp driver (right chat checked, delivery checked)
     install_packages  the coding agent installing Python packages
     close_app         closing an application (unsaved work could be lost)
     power             shutdown / restart / Wi-Fi (always asked; cannot be turned off)
@@ -40,6 +43,7 @@ DEFAULTS: dict[str, bool] = {
     "move_files": True,
     "organize_files": True,
     "send_message": True,
+    "send_whatsapp": True,
     "install_packages": True,
     "close_app": False,
     "power": True,

@@ -76,3 +76,6 @@ models/
 
 # Wake-word debug recordings (local only)
 memory/wake_debug/
+
+# The owner's standing rules (core/rulebook) — personal
+rulebook/sam_rules.json

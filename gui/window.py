@@ -19,7 +19,7 @@ import psutil
 from PyQt6.QtCore import (
     QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
     QPoint, QPropertyAnimation, QRect, QRectF, QSize, QSizeF, Qt, QTimer,
-    QUrl, pyqtSignal,
+    QUrl, pyqtSignal, QEvent,
 )
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QDragEnterEvent, QDropEvent, QFont,
@@ -413,7 +413,7 @@ class MainWindow(QMainWindow):
         self._update_metrics()
 
         self._log_sig.connect(self._log.append_log)
-        self._gesture_sig.connect(self._refresh_gesture_btn)
+        self._gesture_sig.connect(self._refresh_ctrl_btns)
         self._status_sig.connect(self._on_live_status)
         self._app_cmd_sig.connect(self._on_app_command)
         self._noise_sig.connect(self._on_noise)
@@ -458,7 +458,45 @@ class MainWindow(QMainWindow):
         sc_full = QShortcut(QKeySequence("F11"), self)
         sc_full.activated.connect(self._toggle_fullscreen)
         sc_intr = QShortcut(QKeySequence("Escape"), self)
-        sc_intr.activated.connect(self._do_interrupt)
+        sc_intr.activated.connect(self._esc_pressed)
+        # A drawer closes when you click anywhere else (it used to stay open
+        # until its own button was pressed again).
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def _open_drawers(self) -> list:
+        out = []
+        for drawer, btn in (("_ctrl_drawer", "_ctrl_btn"), ("_quick_drawer", "_drawer_btn")):
+            d = getattr(self, drawer, None)
+            if d is not None and d.isVisible():
+                out.append((d, getattr(self, btn, None)))
+        return out
+
+    def eventFilter(self, obj, event):
+        try:
+            if event.type() == QEvent.Type.MouseButtonPress and self._open_drawers():
+                # Only clicks inside this window: a dropdown list or a dialog is
+                # its own window, and choosing from it must not shut the drawer.
+                if isinstance(obj, QWidget) and obj.window() is self:
+                    gp = event.globalPosition().toPoint()
+                    for drawer, btn in self._open_drawers():
+                        inside = drawer.rect().contains(drawer.mapFromGlobal(gp))
+                        on_btn = btn is not None and btn.rect().contains(btn.mapFromGlobal(gp))
+                        if not inside and not on_btn:       # its button toggles it itself
+                            self._close_controls() if drawer is getattr(self, "_ctrl_drawer", None) \
+                                else self._close_setup()
+        except Exception:
+            pass
+        return False                                         # the click still does its job
+
+    def _esc_pressed(self):
+        """Escape closes an open drawer first; otherwise it interrupts SAM."""
+        if self._open_drawers():
+            self._close_controls()
+            self._close_setup()
+            return
+        self._do_interrupt()
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -1840,7 +1878,7 @@ class MainWindow(QMainWindow):
     def _toggle_controls(self, checked: bool):
         if checked:
             self._close_setup()
-            self._refresh_wake_btns()   # cheap now: the state was warmed at boot
+            self._refresh_ctrl_btns()   # what the settings say NOW (voice may have changed them)
             self._position_ctrl_drawer()
             self._ctrl_drawer.show()
             self._ctrl_drawer.raise_()
@@ -2638,6 +2676,22 @@ class MainWindow(QMainWindow):
         self._log.append_log(
             "SYS: HUD switched to the animated face." if want == "face"
             else "SYS: HUD switched to the reactor core.")
+
+    def _refresh_ctrl_btns(self):
+        """Every switch in the controls drawer, from the saved settings. Voice
+        commands change those settings too ("gesture on karo", "morning brief
+        band karo"), and the buttons used to keep showing the old state."""
+        for fn in (self._refresh_wake_btns, self._refresh_talk_btns,
+                   self._refresh_gesture_btn, self._refresh_hud_btn):
+            try:
+                fn()
+            except Exception:
+                pass
+        try:
+            from memory.config_manager import get_brief_enabled
+            self._update_brief_btn(get_brief_enabled())
+        except Exception:
+            pass
 
     def _refresh_gesture_btn(self):
         """SAM: repaint the hand-gesture row from the saved setting."""

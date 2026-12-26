@@ -50,6 +50,8 @@ PROFILE_PATH = ROOT / "memory" / "voice_profile.json"
 SAMPLE_RATE = 16000
 MIN_SPEECH_S = 0.8
 MIN_SAMPLES = 3
+STRONG_SAMPLES = 10          # fewer than this: the profile may filter, never block a wake
+BLOCK_MARGIN = 0.08          # block only when this far below the threshold
 MAX_SAMPLES = 40
 ENROLL_SECONDS = 45
 MIN_THRESHOLD, MAX_THRESHOLD = 0.40, 0.68
@@ -97,6 +99,7 @@ class VoiceID:
         self._worker: Optional[threading.Thread] = None
         self._samples: list[np.ndarray] = []
         self._threshold_adjust = 0.0
+        self._device = ""
         self._load()
 
     # ── profile ──────────────────────────────────────────────────────────────
@@ -105,8 +108,9 @@ class VoiceID:
             d = json.loads(self.path.read_text(encoding="utf-8"))
             self._samples = [_unit(v) for v in d.get("samples", [])][-MAX_SAMPLES:]
             self._threshold_adjust = float(d.get("threshold_adjust", 0.0))
+            self._device = str(d.get("device") or "")
         except Exception:
-            self._samples, self._threshold_adjust = [], 0.0
+            self._samples, self._threshold_adjust, self._device = [], 0.0, ""
 
     def _save(self) -> None:
         try:
@@ -115,6 +119,7 @@ class VoiceID:
             tmp.write_text(json.dumps({
                 "samples": [[round(float(x), 5) for x in v] for v in self._samples],
                 "threshold_adjust": round(self._threshold_adjust, 3),
+                "device": getattr(self, "_device", ""),
                 "updated": time.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
             os.replace(tmp, self.path)
         except Exception as e:
@@ -152,7 +157,7 @@ class VoiceID:
 
     def reset(self) -> None:
         with self._lock:
-            self._samples, self._threshold_adjust = [], 0.0
+            self._samples, self._threshold_adjust, self._device = [], 0.0, ""
             self._save()
 
     def status(self) -> dict:
@@ -208,7 +213,30 @@ class VoiceID:
         return s >= self.threshold, s
 
     # ── enrolment and continuous learning ────────────────────────────────────
+    # ── which microphone ─────────────────────────────────────────────────────
+    current_device = ""          # set by main: the mic SAM is listening on now
+
+    def same_mic(self) -> bool:
+        """Was the profile learnt on the microphone in use now? A voice print
+        from the laptop mic does not match the same voice through a Bluetooth
+        headset (narrow-band audio): 0.39 for the owner, seen 2026-12-26."""
+        dev = getattr(self, "_device", "")
+        return bool(dev) and dev.strip().lower() == (self.current_device or "").strip().lower()
+
+    def wake_verdict(self, pcm: bytes) -> tuple[Optional[bool], Optional[float]]:
+        """For the wake word: False only when the profile is strong (enough
+        samples, same mic) and the voice is clearly someone else's. A weak or
+        other-mic profile never keeps the owner from waking SAM."""
+        ok, score = self.verify(pcm)
+        if ok is not False:
+            return ok, score
+        strong = len(self._samples) >= STRONG_SAMPLES and self.same_mic()
+        if strong and score is not None and score < self.threshold - BLOCK_MARGIN:
+            return False, score
+        return None, score
+
     def start_enroll(self, seconds: float = ENROLL_SECONDS) -> None:
+        self._device = self.current_device or getattr(self, "_device", "")
         self._enroll_until = time.monotonic() + seconds
         self._ensure_worker()
 

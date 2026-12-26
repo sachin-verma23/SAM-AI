@@ -40,6 +40,10 @@ _NO = re.compile(
 
 
 def user_said_yes(text: str) -> bool:
+    # The speech recogniser sometimes writes a short "haan" as Spanish "Sí."
+    # (seen 2026-12-26). Only the whole reply counts — "choti si baat" is not a yes.
+    if re.sub(r"[^\w]", "", (text or "").lower()) in ("si", "sí"):
+        return True
     return bool(_YES.search(text or "")) and not _NO.search(text or "")
 
 

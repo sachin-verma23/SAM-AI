@@ -68,6 +68,24 @@ def match_score(query: str, chat: str) -> int:
     return 1 if all(w in c.split() or w in c for w in q.split()) else 0
 
 
+def pick(rows: list, name: str, strict: bool = False):
+    """The row for a spoken name: (info, element, error). With strict (sending
+    without confirmation) two equally good matches are refused, and a loose
+    'every word found' match must be the only one."""
+    scored = sorted(((match_score(name, r["chat"]), r, e) for r, e in rows),
+                    key=lambda x: -x[0])
+    if not scored or scored[0][0] == 0:
+        return None, None, f"no chat named '{name}'"
+    top = scored[0][0]
+    best = [x for x in scored if x[0] == top]
+    if len(best) > 1 and (strict or top < 3):
+        names = ", ".join(x[1]["chat"] for x in best[:4])
+        return None, None, f"'{name}' matches several chats ({names}) — say the full name"
+    if strict and top == 1 and len([x for x in scored if x[0] > 0]) > 1:
+        return None, None, f"'{name}' is not clear enough — say the full chat name"
+    return best[0][1], best[0][2], ""
+
+
 def chat_from_composer(name: str) -> str:
     """'Type a message to group SMS' -> 'SMS'."""
     n = (name or "").strip()
@@ -288,30 +306,85 @@ def open_chat(name: str = "", index: int = 0) -> str:
     name = (name or "").strip()
     if not name:
         return outcome.ask("whatsapp", "which chat — a name, or its position like 'first'")
-    # already in the visible list? click it directly
-    best = max(((match_score(name, r["chat"]), r, e) for r, e in _rows(f)), default=(0, None, None),
-               key=lambda x: x[0])
-    if best[0] < 2:
+    got, info, err = _open_by_name(win, name, strict=False)
+    if not got:
+        return outcome.failed("whatsapp", err)
+    return outcome.done("whatsapp", opened=got, unread=info["unread"], verified=True,
+                        next="to read it, call screen_process on the screen")
+
+
+def _open_by_name(win, name: str, strict: bool):
+    """Open a chat by name (visible list first, then the search box).
+    Returns (open chat name, row info, error)."""
+    from pywinauto.keyboard import send_keys
+    f = _find(win)
+    info, el, err = pick(_rows(f), name, strict)
+    if info is None or match_score(name, info["chat"]) < 2:
         if f["search"] is None:
-            return outcome.failed("whatsapp", "could not find WhatsApp's search box")
+            return "", None, "could not find WhatsApp's search box"
         _click(f["search"])
         time.sleep(0.2)
         _paste(name)
         time.sleep(1.2)                       # results replace the chat list
-        f = _find(win)
-        best = max(((match_score(name, r["chat"]), r, e) for r, e in _rows(f)), default=(0, None, None),
-                   key=lambda x: x[0])
-        if best[0] == 0:
-            from pywinauto.keyboard import send_keys
+        info, el, err = pick(_rows(_find(win)), name, strict)
+        if info is None:
             send_keys("{ESC}")
-            return outcome.failed("whatsapp", f"no chat named '{name}' was found in WhatsApp")
-    _, info, el = best
+            return "", None, err + " in WhatsApp"
     _click(el)
     got = _confirm(win, info["chat"])
     if not got:
-        return outcome.failed("whatsapp", f"found '{info['chat']}' but the chat did not open")
-    return outcome.done("whatsapp", opened=got, unread=info["unread"], verified=True,
-                        next="to read it, call screen_process on the screen")
+        return "", None, f"found '{info['chat']}' but the chat did not open"
+    return got, info, ""
+
+
+def _value(el) -> str:
+    from pywinauto.controls.uiawrapper import UIAWrapper
+    try:
+        return UIAWrapper(el).iface_value.CurrentValue or ""
+    except Exception:
+        return ""
+
+
+def send_text(receiver: str, text: str) -> tuple[bool, str]:
+    """Send a WhatsApp message, checked at every step: the right chat is open
+    (read back from the message box), the box was empty (an unsent draft is
+    never wiped), the text landed in it, and it emptied after Enter.
+    (sent?, chat name or the reason it was not sent)."""
+    from pywinauto.keyboard import send_keys
+    text = (text or "").strip()
+    if not receiver or not text:
+        return False, "who to send to and what to say are both needed"
+    win, why = _ensure_window()
+    if win is None:
+        return False, why
+    try:
+        _raise(win.handle)
+        time.sleep(0.3)
+    except Exception:
+        pass
+    chat, info, err = _open_by_name(win, receiver, strict=True)
+    if not chat:
+        return False, err
+    comp = _find(win)["composer"]
+    if comp is None or match_score(chat, chat_from_composer(comp.name)) < 2:
+        return False, "the message box of that chat could not be found"
+    if _value(comp).strip():
+        return False, f"there is an unsent draft in {chat}'s chat — I did not touch it"
+    _click(comp)
+    time.sleep(0.15)
+    _paste(text)
+    time.sleep(0.3)
+    typed = _value(comp)
+    if fold(text)[:30] not in fold(typed):
+        send_keys("^a{BACKSPACE}")
+        return False, "the text did not land in the message box, so nothing was sent"
+    send_keys("{ENTER}")
+    end = time.monotonic() + 4.0
+    while time.monotonic() < end:
+        time.sleep(0.3)
+        if not _value(comp).strip():
+            return True, chat
+    return False, f"pressed Enter in {chat}'s chat but the message box did not empty — check WhatsApp"
 
 
 def whatsapp(parameters: dict, player=None) -> str:
@@ -327,6 +400,11 @@ def whatsapp(parameters: dict, player=None) -> str:
                 if idx:
                     name = ""
             return open_chat(name=name, index=idx)
+        if action in ("send", "send_message"):
+            ok, msg = send_text(str(parameters.get("name") or ""), str(parameters.get("message") or ""))
+            if ok:
+                return outcome.done("whatsapp", sent_to=msg, verified=True)
+            return outcome.failed("whatsapp", msg)
         if action in ("current", "which"):
             win = _window()
             if win is None:

@@ -735,6 +735,15 @@ def _history_append(role: str, text: str) -> None:
         print(f"[History] {e}")
 
 
+def startup_greeting(name: str = "", hour: int | None = None) -> str:
+    """'Sachin bhai, good evening, kaise ho?' — first name, part of the day."""
+    h = datetime.now().hour if hour is None else hour
+    part = "morning" if 4 <= h < 12 else ("afternoon" if 12 <= h < 17 else "evening")
+    first = (name or "").strip().split(" ")[0] if (name or "").strip() else ""
+    who = f"{first} bhai" if first else "Bhai"
+    return f"{who}, good {part}, kaise ho?"
+
+
 def _past_conversations(local: bool = False) -> str:
     """What was said before — summaries of recent days and the last exchanges —
     so every answer follows on from it, even after a restart. Smaller for the
@@ -1096,7 +1105,18 @@ class SamLive:
     # ── Wake word: state machine ─────────────────────────────────────────────
 
     def set_gestures(self, enabled: bool) -> str:
-        """Turn hand-gesture control on or off. Returns a short status."""
+        """Turn hand-gesture control on or off. Returns a short status. The
+        controls drawer is repainted either way — by voice it used to keep
+        showing GESTURES: OFF while the camera was already watching."""
+        try:
+            return self._set_gestures(enabled)
+        finally:
+            try:
+                self.ui.refresh_controls()
+            except Exception:
+                pass
+
+    def _set_gestures(self, enabled: bool) -> str:
         from core import gestures
         from memory.config_manager import save_gestures_enabled
         ctl = gestures.controller()
@@ -1220,7 +1240,7 @@ class SamLive:
             self._heal.apply_saved(g, v)
             if self._doctor is not None:
                 self._barge_ratio = self._doctor.ratio_for(self._spk_key)
-        _ws.voice_check = v.verify if (v is not None and get_voice_check_wake()) else None
+        _ws.voice_check = v.wake_verdict if (v is not None and get_voice_check_wake()) else None
         if g is not None:
             g.on_segment = v.submit_segment if v is not None else None
             g.verifier = ((lambda pcm: v.verify(pcm)[0])
@@ -2351,6 +2371,13 @@ class SamLive:
         if past:
             parts.append(past)
         parts.append(sys_prompt)
+        try:                                   # the owner's standing rules (core/rulebook)
+            from core import rulebook as _rulebook
+            _rules = _rulebook.for_prompt()
+            if _rules:
+                parts.append(_rules)
+        except Exception as _e:
+            print(f"[Rulebook] not loaded: {_e}")
 
         cfg = dict(
             response_modalities=["AUDIO"],
@@ -2820,6 +2847,14 @@ class SamLive:
                 )
                 _mic_stream = _open_mic(None)
 
+            # The voice profile remembers which mic it was learnt on: a print
+            # from another mic must not keep the owner from waking SAM.
+            try:
+                from core import voice_id as _vid
+                _vid.VoiceID.current_device = (
+                    _mic_name if _mic_dev is not None else sd.query_devices(kind="input")["name"])
+            except Exception:
+                pass
             with _mic_stream:
                 print("[SAM] 🎤 Mic stream open")
                 while True:
@@ -3196,6 +3231,26 @@ class SamLive:
         lang = _val("language")
         name = _val("name")
         time_str = datetime.now().strftime("%H:%M")
+
+        # The owner wants one line on start and nothing else.
+        try:
+            from memory.config_manager import get_startup_greeting_only
+            greeting_only = get_startup_greeting_only()
+        except Exception:
+            greeting_only = True
+        if greeting_only:
+            await asyncio.sleep(0.3)
+            if not self.session:
+                return
+            line = startup_greeting(name)
+            await self.session.send_client_content(
+                turns={"role": "user", "parts": [{"text":
+                    "[STARTUP_BRIEFING] Say exactly this line, in these words, and nothing "
+                    f"else — no time, no news, no tasks, no earlier conversation, no tools: \"{line}\""}]},
+                turn_complete=True,
+            )
+            print(f"[SAM] Startup greeting sent: {line}")
+            return
 
         # What the briefing covers is the routine's to say (core/routines): the
         # news and its topic, and anything the user added to it. No options is

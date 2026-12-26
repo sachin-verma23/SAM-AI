@@ -178,52 +178,27 @@ def _desktop_send(app_name: str, receiver: str, message: str) -> str:
     )
 
 def _send_whatsapp(receiver: str, message: str) -> str:
-    """WhatsApp goes through the verified driver when there is one.
+    """WhatsApp goes through the verified driver (actions/whatsapp) only.
 
-    _desktop_send below is a sequence of keystrokes with sleeps between them:
-    it presses Win, types the app name, presses Ctrl+F, types the contact,
-    presses Enter twice and reports success — without ever reading back which
-    window received any of that. When the machine is a second slower than the
-    sleeps assume, the whole sequence lands somewhere else and the user is
-    still told the message was sent.
-
-    plugins/_whatsapp_core.py already drives WhatsApp properly for the calling
-    plugins: it finds the real window, opens the conversation, checks the
-    conversation is the right person's, types, and confirms the box emptied
-    before it says "sent". Using it here costs nothing and removes the one
-    failure that matters — a message reported as delivered that never left.
-
-    The blind path stays as the fallback for a machine where the driver cannot
-    run at all (the plugin file removed, a missing dependency, no WhatsApp).
-    But once the driver HAS run, its answer stands: falling back after it
-    refused to send is how a message ends up typed into the wrong
-    conversation, which is worse than not sending it.
-    """
+    _desktop_send below is a sequence of keystrokes with sleeps between them
+    that never reads back which window received them; it remains for the
+    other apps, which still ask for confirmation first."""
+    # The verified driver is actions/whatsapp: it opens the chat, reads the
+    # chat's name back from the message box, refuses an unclear name or an
+    # unsent draft, types, and confirms the box emptied. There is NO blind
+    # fallback any more — WhatsApp messages go out without a confirmation
+    # (owner's setting, 2026-12-26), so a message that might land in the wrong
+    # chat must not be sent at all. (plugins/_whatsapp_core never existed.)
     try:
-        from plugins import _whatsapp_core as wa
+        from actions import whatsapp as wa
+        sent, info = wa.send_text(receiver, message)
     except Exception as e:
-        print(f"[SendMessage] WhatsApp driver unavailable ({e}) — typing blind.")
-        return _desktop_send("WhatsApp", receiver, message)
-
-    try:
-        transport, why = wa.get()
-    except Exception as e:
-        print(f"[SendMessage] WhatsApp driver failed to start ({e}) — typing blind.")
-        return _desktop_send("WhatsApp", receiver, message)
-
-    if transport is None:
-        print(f"[SendMessage] {why} — typing blind.")
-        return _desktop_send("WhatsApp", receiver, message)
-
-    sent, failure = transport.send_message_to(receiver, message)
+        return outcome.failed("send_message", f"WhatsApp could not be controlled: {e}",
+                              platform="WhatsApp", to=receiver)
     if sent:
-        # The one platform that can say `done`: the driver opened the
-        # conversation, proved it was the right person's, typed, and confirmed
-        # the box emptied.
-        return outcome.done("send_message", platform="WhatsApp",
-                            to=receiver, verified=True)
-    return outcome.failed("send_message", failure,
-                          platform="WhatsApp", to=receiver)
+        return outcome.done("send_message", platform="WhatsApp", to=info, verified=True)
+    return outcome.failed("send_message", info, platform="WhatsApp", to=receiver)
+
 
 def _send_telegram(receiver: str, message: str) -> str:
     return _desktop_send("Telegram", receiver, message)
@@ -345,7 +320,10 @@ def send_message(
         return _start_sending(player, platform, receiver, message_text, preview)
 
     from core import policy
-    return policy.gate("send_message", f"Send {platform} message to {receiver}",
+    # WhatsApp has its own switch (owner turned its confirmation off; the
+    # verified driver checks the chat instead); every other app still asks.
+    category = "send_whatsapp" if _resolve_platform(platform) is _send_whatsapp else "send_message"
+    return policy.gate(category, f"Send {platform} message to {receiver}",
                        f'"{message_text[:160]}"', _go)
 
 

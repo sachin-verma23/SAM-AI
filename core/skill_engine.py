@@ -40,6 +40,7 @@ import json
 import re
 import shutil
 import subprocess
+import os
 import sys
 import threading
 import time
@@ -284,8 +285,16 @@ def _sample_text(key: str, description: str) -> str:
 def smoke(path: Path, params: dict) -> str:
     """Run the skill once in a child process. '' when it answered, otherwise why not."""
     try:
+        # A test run must not change the owner's files: it runs in a temporary
+        # folder, and SAM_SKILL_SMOKE sends core modules' writes to temp copies
+        # (a skill's test once wrote "call the user Commander" into the real
+        # rulebook).
+        import tempfile
+        sandbox = tempfile.mkdtemp(prefix="sam_skill_smoke_")
+        env = {**os.environ, "SAM_SKILL_SMOKE": "1",
+               "PYTHONPATH": str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
         r = subprocess.run([sys.executable, "-m", "core.skill_smoke", str(path),
-                            json.dumps(params)], cwd=ROOT, capture_output=True, text=True,
+                            json.dumps(params)], cwd=sandbox, env=env, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=SMOKE_TIMEOUT,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:

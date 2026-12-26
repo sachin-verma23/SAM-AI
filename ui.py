@@ -278,6 +278,14 @@ class SamUI:
         except Exception:
             pass
 
+    def refresh_controls(self) -> None:
+        """Thread-safe: repaint the controls drawer's switches from the saved
+        settings (call after a voice command changed one)."""
+        try:
+            self._win._gesture_sig.emit()
+        except Exception:
+            pass
+
     def set_noise(self, info: dict) -> None:
         """Thread-safe: feed the header noise meter — keys level, floor,
         threshold (int16 RMS) and silent (bool)."""

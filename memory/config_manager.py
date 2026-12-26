@@ -355,6 +355,25 @@ def save_media_resolution(value: str) -> None:
     _save_flag("media_resolution", v if v in MEDIA_RESOLUTIONS else "medium")
 
 
+def get_startup_greeting_only() -> bool:
+    """On start SAM only says '<name> bhai, good evening, kaise ho?' — no
+    time, news, pending list or summary of earlier talk (owner's wish,
+    2026-12-26). False brings back the full opening briefing."""
+    return bool(load_api_keys().get("startup_greeting_only", True))
+
+
+@_locked
+def save_confirm_action(category: str, ask: bool) -> None:
+    """Whether one kind of action asks on screen first (core/policy)."""
+    ensure_config_dir()
+    data = _read_for_write()
+    cur = data.get("confirm_actions")
+    cur = dict(cur) if isinstance(cur, dict) else {}
+    cur[str(category)] = bool(ask)
+    data["confirm_actions"] = cur
+    _write_config(data)
+
+
 @_locked
 def _save_flag(key: str, value) -> None:
     """Read-modify-write one key without disturbing the rest of the config."""

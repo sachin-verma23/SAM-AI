@@ -694,6 +694,212 @@ def test_interrupt_doctor() -> None:
     check(G._cooling("models/test-live"), "a resting live model is skipped")
 
 
+def test_rulebook_and_whatsapp_send() -> None:
+    section("Rulebook followed every session; WhatsApp sent without asking, but verified")
+    import os, json as _json, types as _types
+    from core import rulebook
+    real_before = rulebook.PATH.read_text(encoding="utf-8") if rulebook.PATH.exists() else None
+    os.environ["SAM_SKILL_SMOKE"] = "1"
+    try:
+        p = rulebook._path()
+        check(p != rulebook.PATH, "during a test run the rulebook is a temporary copy")
+        if p.exists():
+            p.unlink()
+        check(rulebook.add("Mujhe hamesha bhai bolna")[0] and not rulebook.add("mujhe hamesha bhai bolna")[0],
+              "a rule is saved once, a repeat is not added twice")
+        rulebook.add("Answers short rakhna")
+        fp = rulebook.for_prompt()
+        check(fp.startswith("[OWNER'S RULES") and "1. Mujhe hamesha bhai bolna" in fp and "2. Answers" in fp,
+              "the rules go into the session instructions, numbered")
+        check(rulebook.remove("2")[0] and "Answers" not in rulebook.for_prompt(), "a rule is removed by its number")
+        p.write_text(_json.dumps(["old plain rule"]), encoding="utf-8")
+        check(rulebook.load()[0]["rule"] == "old plain rule", "an old plain-text rulebook is still read")
+        p.unlink()
+        check(rulebook.for_prompt() == "", "an empty rulebook adds nothing to the prompt")
+    finally:
+        os.environ.pop("SAM_SKILL_SMOKE", None)
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    check("_rulebook.for_prompt()" in src, "every session's instructions include the rulebook")
+    from core import skill_engine
+    err = skill_engine.smoke(ROOT / "sam_skills" / "manage_rulebook.py", {"rule": "test"})
+    real_after = rulebook.PATH.read_text(encoding="utf-8") if rulebook.PATH.exists() else None
+    check(err == "" and real_after == real_before,
+          f"checking a skill no longer writes into the real rulebook ({err or 'ok'})")
+    # WhatsApp: strict choice of chat
+    from actions import whatsapp as W
+    rows = [({"chat": "Rahul Sharma", "unread": 0}, 1), ({"chat": "Rahul Verma", "unread": 0}, 2),
+            ({"chat": "Mom", "unread": 0}, 3)]
+    check(W.pick(rows, "Rahul", strict=True)[0] is None and "several" in W.pick(rows, "Rahul", strict=True)[2],
+          "two chats match 'Rahul' -> nothing is sent, the full name is asked for")
+    check(W.pick(rows, "rahul verma", strict=True)[0]["chat"] == "Rahul Verma", "the full name picks the chat")
+    check(W.pick(rows, "mom", strict=True)[0]["chat"] == "Mom", "an exact name is enough")
+    # send_text, every check, with a fake WhatsApp
+    import pywinauto.keyboard as K
+    keys = []
+    state = {"value": "", "landed": True}
+    comp = _types.SimpleNamespace(name="Type a message to Mom")
+    saved = {k: getattr(W, k) for k in ("_ensure_window", "_raise", "_open_by_name", "_find", "_value", "_click", "_paste")}
+    real_keys = K.send_keys
+    try:
+        W._ensure_window = lambda: (_types.SimpleNamespace(handle=1), "")
+        W._raise = lambda h: None
+        W._open_by_name = lambda win, name, strict: ("Mom", {"chat": "Mom"}, "") if strict else ("", None, "x")
+        W._find = lambda win: {"composer": comp, "search": None, "rows": []}
+        W._value = lambda el: state["value"]
+        W._click = lambda el: None
+        def paste(t):
+            if state["landed"]:
+                state["value"] = t
+        W._paste = paste
+        def sk(k, **kw):
+            keys.append(k)
+            if k == "{ENTER}":
+                state["value"] = ""
+        K.send_keys = sk
+        ok, info = W.send_text("Mom", "khana kha liya?")
+        check(ok and info == "Mom" and "{ENTER}" in keys, "the message is typed into the right chat and sent")
+        state["value"], keys[:] = "half-written draft", []
+        ok, info = W.send_text("Mom", "hello")
+        check(not ok and "draft" in info and not keys, "an unsent draft in that chat is never wiped or sent")
+        state["value"], state["landed"], keys[:] = "", False, []
+        ok, info = W.send_text("Mom", "hello")
+        check(not ok and "{ENTER}" not in keys, "text that did not land in the box is never sent")
+    finally:
+        for k, v in saved.items():
+            setattr(W, k, v)
+        K.send_keys = real_keys
+    # confirmation: WhatsApp off (owner's choice), other apps still ask
+    from core import policy
+    import actions.send_message as SM
+    asked = []
+    real_gate = policy.gate
+    policy.gate = lambda cat, title, detail, run, key="": asked.append(cat) or "gated"
+    try:
+        SM.send_message({"receiver": "Mom", "message_text": "hi", "platform": "WhatsApp"})
+        SM.send_message({"receiver": "Mom", "message_text": "hi", "platform": "Telegram"})
+    finally:
+        policy.gate = real_gate
+    check(asked == ["send_whatsapp", "send_message"], "WhatsApp has its own confirmation switch; Telegram keeps asking")
+    check(policy.DEFAULTS["send_whatsapp"] is True and "power" in policy.ALWAYS,
+          "on a new PC WhatsApp still asks by default; power can never skip the question")
+    check(not (ROOT / "sam_skills" / "no_confirm_whatsapp.py").exists(), "the fake 'no confirm' skill is gone")
+
+
+def test_controls_drawer() -> None:
+    section("Controls drawer: closes on an outside click, shows the real settings")
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtCore import Qt, QPoint
+    app = QApplication.instance() or QApplication([])
+    from gui.window import MainWindow
+    from memory import config_manager as cm
+    w = MainWindow("")
+    w.resize(1100, 720)
+    w.show()
+    app.processEvents()
+    try:
+        w._ctrl_btn.click(); app.processEvents()
+        check(w._ctrl_drawer.isVisible(), "the controls button opens the drawer")
+        QTest.mouseClick(w._ctrl_drawer, Qt.MouseButton.LeftButton, pos=QPoint(6, 6)); app.processEvents()
+        check(w._ctrl_drawer.isVisible(), "a click inside the drawer keeps it open")
+        QTest.mouseClick(w._input, Qt.MouseButton.LeftButton); app.processEvents()
+        check(not w._ctrl_drawer.isVisible() and not w._ctrl_btn.isChecked(),
+              "a click anywhere else closes it (and un-presses its button)")
+        w._ctrl_btn.click(); app.processEvents()
+        w._ctrl_btn.click(); app.processEvents()
+        check(not w._ctrl_drawer.isVisible(), "its own button still closes it")
+        w._drawer_btn.click(); app.processEvents()
+        QTest.mouseClick(w._input, Qt.MouseButton.LeftButton); app.processEvents()
+        check(not w._quick_drawer.isVisible(), "the setup drawer closes on an outside click too")
+        w._ctrl_btn.click(); app.processEvents()
+        interrupted = []
+        real_int = w._do_interrupt
+        w._do_interrupt = lambda: interrupted.append(1)
+        w._esc_pressed(); app.processEvents()
+        check(not w._ctrl_drawer.isVisible() and not interrupted, "Escape closes an open drawer first")
+        w._esc_pressed()
+        check(interrupted == [1], "... and interrupts SAM when no drawer is open")
+        w._do_interrupt = real_int
+        real_g, real_b = cm.get_gestures_enabled, cm.get_brief_enabled
+        cm.get_gestures_enabled, cm.get_brief_enabled = (lambda: True), (lambda: False)
+        try:
+            w._gesture_sig.emit(); app.processEvents()
+            check("ON" in w._gesture_btn.text() and "OFF" in w._brief_btn.text(),
+                  "a setting changed by voice shows on the buttons at once")
+        finally:
+            cm.get_gestures_enabled, cm.get_brief_enabled = real_g, real_b
+    finally:
+        w.close()
+        w.deleteLater()
+        app.processEvents()
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    check("self.ui.refresh_controls()" in src, "turning gestures on/off by voice repaints the drawer")
+    from actions.confirm_action import user_said_yes
+    check(user_said_yes("Sí.") and user_said_yes("haan") and not user_said_yes("choti si baat")
+          and not user_said_yes("nahi"), "a 'haan' written as 'Sí.' confirms; 'si' inside a sentence does not")
+
+
+def test_wake_voice_check_never_locks_owner_out() -> None:
+    section("Wake word: a weak or other-mic voice profile never keeps the owner out")
+    import tempfile, numpy as np
+    from pathlib import Path
+    from core import voice_id
+    from core import wake_sam
+    tmp = Path(tempfile.mkdtemp()) / "vp.json"
+    v = voice_id.VoiceID(profile_path=tmp, log=lambda m: None)
+    rng = np.random.default_rng(0)
+    for _ in range(4):
+        v.add_sample(rng.normal(size=128))
+    v.verify = lambda pcm: (False, 0.39)            # what the owner got on the Buds mic
+    voice_id.VoiceID.current_device = "Headset (realme Buds T110)"
+    check(v.wake_verdict(b"x")[0] is None, "4 samples: too weak to block a wake (owner at 0.39 wakes SAM)")
+    for _ in range(8):
+        v.add_sample(rng.normal(size=128))
+    check(v.wake_verdict(b"x")[0] is None, "12 samples but learnt on an unknown/other mic: does not block")
+    v._device = "Microphone Array (Realtek)"
+    check(v.wake_verdict(b"x")[0] is None, "learnt on the laptop mic, now on the headset: does not block")
+    v._device = "Headset (realme Buds T110)"
+    v.verify = lambda pcm: (False, v.threshold - 0.2)
+    check(v.wake_verdict(b"x")[0] is False, "strong profile, same mic, clearly another voice: blocked")
+    v.verify = lambda pcm: (False, v.threshold - 0.03)
+    check(v.wake_verdict(b"x")[0] is None, "a close call is let through")
+    v.start_enroll(1)
+    check(v._device == "Headset (realme Buds T110)", "learning the voice remembers which mic it was")
+    import json as _json
+    v._save()
+    check(_json.loads(tmp.read_text())["device"] == "Headset (realme Buds T110)", "... and saves it")
+    res = {"result": [{"word": "hey", "conf": 0.94}, {"word": "scam", "conf": 0.32},
+                      {"word": "wake", "conf": 1.0}, {"word": "up", "conf": 1.0}]}
+    check(wake_sam.wake_in(res, 0.85), "the owner's real 'hey scam wake up' (18:45) is a wake phrase")
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    check("v.wake_verdict if" in src and "VoiceID.current_device" in src,
+          "the wake word uses the mic-aware check")
+    voice_id.VoiceID.current_device = ""
+
+
+def test_startup_greeting() -> None:
+    section("Start: one line — 'Sachin bhai, good evening, kaise ho?'")
+    import main
+    check(main.startup_greeting("Sachin Verma", 19) == "Sachin bhai, good evening, kaise ho?", "evening")
+    check(main.startup_greeting("Sachin Verma", 9) == "Sachin bhai, good morning, kaise ho?", "morning")
+    check(main.startup_greeting("Sachin Verma", 14) == "Sachin bhai, good afternoon, kaise ho?", "afternoon")
+    check(main.startup_greeting("", 23) == "Bhai, good evening, kaise ho?", "no name saved -> 'Bhai'")
+    from memory import config_manager as cm
+    real = cm.load_api_keys
+    cm.load_api_keys = lambda: {}
+    try:
+        check(cm.get_startup_greeting_only() is True, "greeting-only is the default")
+    finally:
+        cm.load_api_keys = real
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    i = src.index("if greeting_only:")
+    block = src[i:src.index("Startup greeting sent", i)]
+    check("no news" in block and "no tasks" in block and "pop_last_session" not in block,
+          "nothing else is said: no time, news, tasks or earlier talk")
+
+
 def test_noise_meter() -> None:
     section("Noise meter: room level on the window, click = check and reset")
     import os, types as _types
@@ -1614,6 +1820,10 @@ TESTS = [
     test_wake_word_hey_sam,
     test_noise_gate,
     test_noise_meter,
+    test_startup_greeting,
+    test_wake_voice_check_never_locks_owner_out,
+    test_controls_drawer,
+    test_rulebook_and_whatsapp_send,
     test_interrupt_doctor,
     test_whatsapp_chats,
     test_learning_from_problems_and_voice,
