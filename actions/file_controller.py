@@ -1,4 +1,5 @@
 import os
+import time
 import shutil
 import platform
 from pathlib import Path
@@ -175,6 +176,47 @@ def _resolve_path(raw: str) -> Path:
         return shortcuts[head.lower()] / rest if rest else shortcuts[head.lower()]
 
     return Path(raw).expanduser()
+
+def open_path(path: str, name: str = "") -> str:
+    """Open a folder in Explorer or a file in its default app, and check a
+    window for it appeared. The assistant used to hand a folder path to
+    open_app, which typed it into the Start menu, then click the screen at
+    guessed coordinates — the folder never opened (2026-12-28)."""
+    base = _resolve_path(path or "desktop")
+    target = base / name if name else base
+    if not target.exists() and name:
+        # "my data" for "My Data", "cv" for "Sachin Verma CV.pdf"
+        try:
+            low = name.lower().strip()
+            hits = [p for p in base.iterdir() if p.name.lower() == low] or \
+                   [p for p in base.iterdir() if low in p.name.lower()]
+            if len(hits) == 1:
+                target = hits[0]
+            elif len(hits) > 1:
+                return (f"Several items match '{name}' in {base}: "
+                        + ", ".join(h.name for h in hits[:6]) + ". Which one?")
+        except OSError:
+            pass
+    if not target.exists():
+        return f"Could not open: {target} does not exist."
+    try:
+        os.startfile(str(target))                 # noqa: S606 — the OS default handler
+    except Exception as e:
+        return f"Could not open {target.name}: {e}"
+    if target.is_dir():
+        try:
+            from pywinauto import Desktop
+            for _ in range(15):
+                time.sleep(0.2)
+                titles = [w.window_text() for w in Desktop(backend="uia").windows()]
+                if any(t.strip().lower() == target.name.lower() or
+                       t.lower().startswith(target.name.lower() + " -") for t in titles):
+                    return f"Opened the folder {target.name} in File Explorer (window is on screen)."
+        except Exception:
+            pass
+        return f"Asked Windows to open the folder {target.name}; check that its window is in front."
+    return f"Opened {target.name} with its default app."
+
 
 def _format_size(b: int) -> str:
     for unit in ["B", "KB", "MB", "GB", "TB"]:
@@ -721,6 +763,9 @@ def file_controller(
         if action == "list":
             return list_files(path)
 
+        elif action == "open":
+            return open_path(path, name=name)
+
         elif action == "create_file":
             return create_file(path, name=name, content=params.get("content", ""))
 
@@ -782,13 +827,13 @@ def file_controller(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "file_controller",
-    "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, disk usage.",
+    "description": "Manages files and folders: open (a folder in File Explorer / a file in its app — use this, not open_app, for folders and files), list, create, delete, move, copy, rename, read, write, find, disk usage.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"
+                "description": "open | list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"
             },
             "path": {
                 "type": "STRING",

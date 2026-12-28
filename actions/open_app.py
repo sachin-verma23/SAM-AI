@@ -299,6 +299,18 @@ def open_app(parameters=None, response=None, player=None,
             app=spoken,
         )
 
+    # A folder or file path is not an app: typing it into the Start menu did
+    # nothing (2026-12-28). Open it with the OS handler instead.
+    if ("\\" in spoken or "/" in spoken) and _SYSTEM == "Windows":
+        try:
+            from actions.file_controller import open_path
+            msg = open_path(spoken)
+            if msg.startswith(("Opened", "Asked")):
+                return outcome.done("open_app", app=spoken, note=msg)
+            return outcome.failed("open_app", msg, app=spoken)
+        except Exception as e:
+            return outcome.failed("open_app", f"could not open that path: {e}", app=spoken)
+
     # Already open? Then there is nothing to launch and nothing to wait for,
     # and saying so is more useful than a second copy. This is also the one
     # branch that can answer `done` immediately, because the evidence is

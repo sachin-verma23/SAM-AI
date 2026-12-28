@@ -173,10 +173,19 @@ def _find(win) -> dict:
     for e in _walk(win):
         ct, name = e.control_type, (e.name or "")
         low = name.lower()
-        if ct == "Edit" and low.startswith(SEARCH_NAME) and found["search"] is None:
-            found["search"] = e
-        elif ct == "Edit" and low.startswith(COMPOSER_PREFIX) and found["composer"] is None:
-            found["composer"] = e
+        if ct == "Edit" and low.startswith(COMPOSER_PREFIX):
+            if found["composer"] is None:
+                found["composer"] = e
+        elif ct == "Edit" and found["search"] is None:
+            # The search box is named "Search or start a new chat" only while it
+            # is empty; with text in it the name is "" (seen 2026-12-28, after
+            # opening a chat by search) — so it is also known by where it is.
+            try:
+                in_left = e.rectangle.left < right_edge
+            except Exception:
+                in_left = False
+            if low.startswith(SEARCH_NAME) or (in_left and not low):
+                found["search"] = e
         elif ct == "DataGrid" and not found["rows"]:
             try:
                 if e.rectangle.left > right_edge:
@@ -288,6 +297,9 @@ def open_chat(name: str = "", index: int = 0) -> str:
     except Exception:
         pass
     f = _find(win)
+    if index and f["search"] is not None and _value(f["search"]).strip():
+        _clear_search(f["search"])            # positions mean the chat list, not search results
+        f = _find(win)
     if index:
         rows = _rows(f)
         if not rows:
@@ -335,6 +347,107 @@ def _open_by_name(win, name: str, strict: bool):
     if not got:
         return "", None, f"found '{info['chat']}' but the chat did not open"
     return got, info, ""
+
+
+def _clear_search(search) -> None:
+    from pywinauto.keyboard import send_keys
+    try:
+        _click(search)
+        time.sleep(0.15)
+        send_keys("^a{BACKSPACE}{ESC}")
+        time.sleep(0.6)
+    except Exception:
+        pass
+
+
+def _clip_files(paths: list[str]) -> None:
+    """Put files on the clipboard the way Explorer's Copy does (CF_HDROP), so
+    Ctrl+V in WhatsApp attaches them."""
+    import struct
+    import win32clipboard
+    import win32con
+    data = struct.pack("IiiII", 20, 0, 0, 0, 1) + ("\0".join(paths) + "\0\0").encode("utf-16-le")
+    win32clipboard.OpenClipboard()
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32con.CF_HDROP, data)
+    finally:
+        win32clipboard.CloseClipboard()
+
+
+def _file_mentions(win, stem: str) -> int:
+    """How many items in the open chat mention this file (sent files show as
+    a button named '<file name> <TYPE> · <size> <time>')."""
+    n = 0
+    st = stem.lower()
+    for e in _walk(win, limit=8000):
+        try:
+            if e.control_type == "Button" and st in (e.name or "").lower():
+                n += 1
+        except Exception:
+            continue
+    return n
+
+
+def send_file(receiver: str, file_path: str, caption: str = "") -> tuple[bool, str]:
+    """Send a file (PDF, photo, document) to a chat, checked: the right chat is
+    open (strict name), no unsent draft is touched, the file is pasted from
+    the clipboard, sent, and then seen in the chat. (sent?, chat or reason)"""
+    import os
+    from pathlib import Path
+    from pywinauto.keyboard import send_keys
+    p = Path(os.path.expanduser(file_path or "")).resolve()
+    if not p.is_file():
+        return False, f"the file {file_path} was not found"
+    if p.stat().st_size > 2 * 1024 ** 3:
+        return False, "the file is over 2 GB, WhatsApp will not take it"
+    win, why = _ensure_window()
+    if win is None:
+        return False, why
+    try:
+        _raise(win.handle)
+        time.sleep(0.3)
+    except Exception:
+        pass
+    chat, info, err = _open_by_name(win, receiver, strict=True)
+    if not chat:
+        return False, err
+    comp = _find(win)["composer"]
+    if comp is None or match_score(chat, chat_from_composer(comp.name)) < 2:
+        return False, "the message box of that chat could not be found"
+    if _value(comp).strip():
+        return False, f"there is an unsent draft in {chat}'s chat — I did not touch it"
+    before = _file_mentions(win, p.stem)
+    old_clip = None
+    try:
+        import pyperclip
+        old_clip = pyperclip.paste()
+    except Exception:
+        pass
+    try:
+        _clip_files([str(p)])
+        _click(comp)
+        time.sleep(0.2)
+        send_keys("^v")
+        time.sleep(2.0)                        # the preview with its own caption box opens
+        if caption:
+            _paste(caption)
+            time.sleep(0.2)
+        send_keys("{ENTER}")
+        end = time.monotonic() + 15.0          # upload time for a big file
+        while time.monotonic() < end:
+            time.sleep(0.8)
+            if _file_mentions(win, p.stem) > before:
+                return True, chat
+        return False, (f"pasted {p.name} into {chat}'s chat and pressed send, but it does not "
+                       f"show in the chat yet — check WhatsApp")
+    finally:
+        if old_clip is not None:
+            try:
+                import pyperclip
+                pyperclip.copy(old_clip)
+            except Exception:
+                pass
 
 
 def _value(el) -> str:
@@ -405,6 +518,17 @@ def whatsapp(parameters: dict, player=None) -> str:
             if ok:
                 return outcome.done("whatsapp", sent_to=msg, verified=True)
             return outcome.failed("whatsapp", msg)
+        if action in ("send_file", "file", "attach"):
+            from core import policy
+            name = str(parameters.get("name") or "")
+            path = str(parameters.get("file") or parameters.get("path") or "")
+
+            def go() -> str:
+                ok, msg = send_file(name, path, str(parameters.get("message") or ""))
+                if ok:
+                    return outcome.done("whatsapp", sent_file=path.split("\\")[-1], to=msg, verified=True)
+                return outcome.failed("whatsapp", msg)
+            return policy.gate("send_whatsapp", f"Send a file on WhatsApp to {name}", path, go)
         if action in ("current", "which"):
             win = _window()
             if win is None:
@@ -424,13 +548,17 @@ TOOL = {
         "action='list_chats': the chats on screen with unread counts and last messages. "
         "action='open_chat' with index (1 = first/pehli chat, 2 = second, -1 = last) or name "
         "(a contact or group, part of the name is fine): opens it and confirms which chat opened. "
-        "action='current': which chat is open. To read or summarise an open chat, call screen_process "
-        "afterwards. To send a message use send_message."
+        "action='current': which chat is open. action='send_file' with name and file (full path; find it "
+        "with file_controller first) and optional message: attaches and sends a file (PDF, photo, document) "
+        "and confirms it appears in the chat — never click the attach icon by hand. To read or summarise an "
+        "open chat, call screen_process afterwards. To send a text message use send_message."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "list_chats | open_chat | current"},
+            "action": {"type": "STRING", "description": "list_chats | open_chat | send_file | current"},
+            "file": {"type": "STRING", "description": "full path of the file to send (send_file)"},
+            "message": {"type": "STRING", "description": "caption to send with the file (send_file)"},
             "name": {"type": "STRING", "description": "chat / contact / group name (open_chat)"},
             "index": {"type": "STRING", "description": "position in the chat list: 1 = first, -1 = last (open_chat)"},
             "limit": {"type": "STRING", "description": "how many chats to list (default 8)"},

@@ -2853,6 +2853,10 @@ class SamLive:
                 from core import voice_id as _vid
                 _vid.VoiceID.current_device = (
                     _mic_name if _mic_dev is not None else sd.query_devices(kind="input")["name"])
+                from core import wake_sam as _wsm
+                _wsm.HEADSET = _wsm.is_headset(_vid.VoiceID.current_device)
+                print(f"[SAM] 🎤 Mic: {_vid.VoiceID.current_device}"
+                      f"{' (headset: easier wake phrase)' if _wsm.HEADSET else ''}")
             except Exception:
                 pass
             with _mic_stream:

@@ -873,7 +873,28 @@ def test_wake_voice_check_never_locks_owner_out() -> None:
     res = {"result": [{"word": "hey", "conf": 0.94}, {"word": "scam", "conf": 0.32},
                       {"word": "wake", "conf": 1.0}, {"word": "up", "conf": 1.0}]}
     check(wake_sam.wake_in(res, 0.85), "the owner's real 'hey scam wake up' (18:45) is a wake phrase")
+    # headset mic (Buds): "hey" gets lost, confidence is lower
+    def r(*ws):
+        return {"result": [{"word": w, "conf": c} for w, c in ws]}
+    check(wake_sam.is_headset("Headset (realme Buds T110)") and not wake_sam.is_headset("Microphone Array (Realtek)"),
+          "a Bluetooth headset mic is recognised")
+    scam = r(("scam", 0.27), ("wake", 0.90), ("up", 0.90))
+    hey_lost = r(("hey", 0.9), ("wake", 0.75), ("up", 0.75))
+    alone = r(("wake", 0.69), ("up", 0.77))
+    decoy = r(("ram", 0.5), ("wake", 1.0), ("up", 1.0))
+    wake_sam.HEADSET = False
+    check(not wake_sam.wake_in(scam, 0.85) and not wake_sam.wake_in(hey_lost, 0.85),
+          "laptop mic: rules stay strict")
+    wake_sam.HEADSET = True
+    try:
+        check(wake_sam.wake_in(scam, 0.70), "headset: 'scam wake up' (owner, 28 Dec, 'hey' lost) wakes SAM")
+        check(wake_sam.wake_in(hey_lost, 0.70), "headset: 'hey … wake up' with the name lost wakes SAM")
+        check(not wake_sam.wake_in(alone, 0.70) and not wake_sam.wake_in(decoy, 0.70),
+              "headset: 'wake up' alone or another name ('ram') still does not")
+    finally:
+        wake_sam.HEADSET = False
     src = (ROOT / "main.py").read_text(encoding="utf-8")
+    check("_wsm.HEADSET = _wsm.is_headset(" in src, "main switches the headset rules from the mic in use")
     check("v.wake_verdict if" in src and "VoiceID.current_device" in src,
           "the wake word uses the mic-aware check")
     voice_id.VoiceID.current_device = ""
@@ -898,6 +919,71 @@ def test_startup_greeting() -> None:
     block = src[i:src.index("Startup greeting sent", i)]
     check("no news" in block and "no tasks" in block and "pop_last_session" not in block,
           "nothing else is said: no time, news, tasks or earlier talk")
+
+
+def test_open_folder_and_whatsapp_file() -> None:
+    section("Open a folder; send a file on WhatsApp, verified")
+    import os, tempfile, types as _types
+    from pathlib import Path
+    import actions.file_controller as FC
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / "My Data").mkdir()
+    (tmp / "My Data" / "Sachin Verma CV.pdf").write_bytes(b"%PDF-1.4")
+    opened = []
+    real_start = getattr(os, "startfile", None)
+    os.startfile = lambda p: opened.append(p)
+    try:
+        msg = FC.open_path(str(tmp), "my data")
+        check(opened and opened[-1].lower().endswith("my data") and msg.startswith(("Opened", "Asked")),
+              "'my data' opens the folder 'My Data' (case does not matter)")
+        check("does not exist" in FC.open_path(str(tmp), "nothing here"), "a missing folder is reported, not guessed")
+        import actions.open_app as OA
+        r = OA.open_app({"app_name": str(tmp / "My Data")})
+        check("status=done" in r and len(opened) == 2, "open_app given a folder path opens it (no Start-menu typing)")
+    finally:
+        if real_start is not None:
+            os.startfile = real_start
+    from actions import whatsapp as W
+    import pywinauto.keyboard as K
+    cv = tmp / "My Data" / "Sachin Verma CV.pdf"
+    state = {"value": "", "mentions": 0, "sent": False}
+    comp = _types.SimpleNamespace(name="Type a message to Anuj (Vaibhav Bhaiya Fia)")
+    saved = {k: getattr(W, k) for k in ("_ensure_window", "_raise", "_open_by_name", "_find", "_value",
+                                        "_click", "_paste", "_clip_files", "_file_mentions")}
+    real_keys = K.send_keys
+    clip = []
+    try:
+        W._ensure_window = lambda: (_types.SimpleNamespace(handle=1), "")
+        W._raise = lambda h: None
+        W._open_by_name = lambda win, name, strict: ("Anuj (Vaibhav Bhaiya Fia)", {"chat": "Anuj"}, "")
+        W._find = lambda win: {"composer": comp, "search": None, "rows": []}
+        W._value = lambda el: state["value"]
+        W._click = lambda el: None
+        W._paste = lambda t: None
+        W._clip_files = lambda paths: clip.append(paths)
+        W._file_mentions = lambda win, stem: state["mentions"]
+        def sk(k, **kw):
+            if k == "{ENTER}" and state["sent"]:
+                state["mentions"] += 1
+        K.send_keys = sk
+        state["sent"] = True
+        ok, info = W.send_file("Anuj", str(cv))
+        check(ok and clip and clip[-1] == [str(cv.resolve())], "the CV is attached from the clipboard, sent, and seen in the chat")
+        state["sent"] = False
+        ok, info = W.send_file("Anuj", str(cv))
+        check(not ok and "does not show" in info, "a file that never shows in the chat is not reported as sent")
+        ok, info = W.send_file("Anuj", str(tmp / "missing.pdf"))
+        check(not ok and "not found" in info, "a missing file is refused")
+        state["value"] = "draft"
+        ok, info = W.send_file("Anuj", str(cv))
+        check(not ok and "draft" in info, "an unsent draft is never touched")
+    finally:
+        for k, v in saved.items():
+            setattr(W, k, v)
+        K.send_keys = real_keys
+    src = (ROOT / "actions" / "whatsapp.py").read_text(encoding="utf-8")
+    check('in_left and not low' in src, "the search box is found even when text in it has blanked its name")
+    check('policy.gate("send_whatsapp"' in src, "sending a file follows the WhatsApp confirmation setting")
 
 
 def test_noise_meter() -> None:
@@ -1820,6 +1906,7 @@ TESTS = [
     test_wake_word_hey_sam,
     test_noise_gate,
     test_noise_meter,
+    test_open_folder_and_whatsapp_file,
     test_startup_greeting,
     test_wake_voice_check_never_locks_owner_out,
     test_controls_drawer,

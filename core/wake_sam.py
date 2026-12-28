@@ -88,6 +88,20 @@ MAX_UTTERANCE_SECONDS = 15.0
 # needs no new constructor arguments):
 LEARNED_ALIASES: set = set()     # name-slot words learnt as the owner's "sam"
 THRESHOLD_BUMP = 0.0             # added to the "wake up" confidence needed
+# A headset / earbud mic sits at the mouth: other people and the TV barely reach
+# it, but its narrow-band Bluetooth audio makes Vosk drop "hey" and lowers the
+# confidence (owner on realme Buds, 2026-12-28: "scam wake up" 0.90, "hey" lost).
+# There, a Sam look-alike counts without "hey", "hey … wake up" counts when the
+# name is lost, and "wake up" needs HEADSET_THRESHOLD. main sets HEADSET.
+HEADSET = False
+HEADSET_THRESHOLD = 0.70
+HEADSET_WORDS = ("headset", "hands-free", "handsfree", "buds", "airpods", "earphone",
+                 "earbud", "headphone", "bluetooth")
+
+
+def is_headset(device_name: str) -> bool:
+    n = (device_name or "").lower()
+    return any(w in n for w in HEADSET_WORDS)
 voice_check = None               # callable(pcm) -> (True/False/None, score)
 on_event = None                  # callable(kind, info): 'ignored', 'voice_rejected', 'woke'
 
@@ -194,9 +208,15 @@ def wake_in(result: dict, threshold: float) -> bool:
         greeted = i > 0 and words[i - 1].get("word") in WAKE_WORDS
         # With "hey" any Sam look-alike counts; without it ("hey" lost on a quiet
         # mic, or not said) only Sam itself — "please wake up" can land on "slam".
-        accepted = (set(SAM_ALIASES) if greeted else set(EXACT_SAM)) | LEARNED_ALIASES
+        # On a headset mic the look-alikes count without "hey" too.
+        accepted = (set(SAM_ALIASES) if (greeted or HEADSET) else set(EXACT_SAM)) | LEARNED_ALIASES
         if name in accepted:
             return True
+    if HEADSET:                          # "hey … wake up" with the name lost
+        for i in range(len(words) - len(COMMAND)):
+            if (words[i].get("word") in WAKE_WORDS
+                    and _confident(words[i + 1:i + 1 + len(COMMAND)], COMMAND, threshold)):
+                return True
     return False
 
 
@@ -291,6 +311,8 @@ class SamWakeDetector:
                 audio = b"".join(self._utt)
                 now = time.monotonic()
                 thr = min(0.97, self._threshold + THRESHOLD_BUMP)
+                if HEADSET:
+                    thr = min(thr, HEADSET_THRESHOLD + THRESHOLD_BUMP)
                 hit = wake_in(result, thr) or (
                     command_only(result, thr)
                     and now - self._name_at <= SPLIT_GAP)        # "hey sam … wake up"
